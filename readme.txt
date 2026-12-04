@@ -1,3 +1,5 @@
+//lastEdit=>2026.11.25-22:39
+//lastEdit=>2026.11.19-00:05
 //lastEdit=>2026.11.06-01:08
 //lastEdit=>2026.11.02-22:32
 //creat:2025.10.01
@@ -6,8 +8,42 @@ thanks:
     Qwen
 
 deepseek prompt
-    1.需求：使用纯c实现vpkg.py的全部功能；(0)必须使用c单文件实现所有功能; (1)c与py的逻辑必须完全一致；(2)c与py变量名函数的命名规则必须完全一致，严禁随意改变大小写; (3)c禁止随意使用第三方库, 头文件尽量少; (4)c在内部使用链表实现list和dict结构, 结构体名称必须分别为str_list, kv_map，实现增删改查时直接修改链表本身而非复制链表后修改，使用函数重载功能，保证str_list与kv_map的增删改查的函数名相同; (5)c内部处结构体和辅助函数外, 一切能闭包的函数全部闭包, 最好能与py的闭包保持一致; (6)需要考虑超长路径名称;
-    2.文件说明: readme.txt为项目整体说明, vpkg.py为python源文件, vpkg_config.txt为配置文件;
+    1.文件说明: readme.txt为项目整体说明, vpkg.py为python源文件, vpkg_config.txt为配置文件;
+    2.需求：使用纯xxx_lang实现vpkg.py的全部功能；
+        2.1.必须使用单文件实现所有功能; 逻辑必须完全一致; 变量名函数的命名规则必须完全一致，严禁随意改变大小写;
+        2.2.禁止随意使用(第三方库&系统调用&系统API), 减少第三方库依赖, 尽量使用内置库;
+        2.3.init_program, extra_config, extra_command三个主函数;
+        2.3.1.除去辅助函数外, 一切能闭包的函数全部闭包, 最好闭包结构保持一致;
+        2.3.2.允许其他外部辅助函数;
+        2.3.3.允许创建list, kv_map等数据结构;
+        2.4.其他考虑情况;
+        2.4.1.需要考虑超长路径名称, 字符串长度溢出;
+        2.4.2.需要创建修改删除文件时的文件占用情况;
+        2.5.反复调试, 确保能够编译通过, 确保所有功能正常运行;
+    3.具体细节
+        3.1.数据结构及其功能要求
+        3.1.1.基础数据结构: list, kv_map; 两者均为有序数据结构, 必须拥有index属性(该属性缩写为idx);
+            |-包含功能：init(初始化一个节点), append, insert, change, find, delete, print(打印结构体的所有节点信息);
+            |-所有功能封装到同一个结构体, 通过类似kv_map.append()的方式进行调用;
+        3.1.2.进阶数据结构: kvMap_info, kvMap_tool, kvMap_script; 均为有序数据结构, 必须拥有index属性(该属性缩写为idx);
+            |-包含功能：init(初始化一个节点), append, insert, change, find, delete, print(打印结构体的所有节点信息), extra(通过字符串解析目标节点并添加到节点末尾);
+            |-所有功能封装到同一个结构体, 通过类似kvMap_info.append()的方式进行调用;
+            |-三大主函数之一extra_config通过调用各个数据结构的extra函数进行解析添加节点;
+            |-若存在添加创建文本文件的功能通过kvMap_script.extra()在创建文件的形式进行创建; 此说明主要针对工具lua安装后配置文件config.lua的创建, pixi安装后以及检测时prefix.bat脚本的创建;
+        3.1.3.全局默认配置vpkg_conf_default若能采用更优雅的换行字符串形式，不要采用如下形式：
+            static const char *vpkg_conf_default =
+            "# lastEdit=>2026.11.25-21:23\n"
+            "# creat:2026.02.01\n"
+            "# vpkg基本配置\n"
+            "info->vpkg\n"
+        3.2.函数要求
+        3.2.1.所有特殊处理函数必须统一命名为unique_handle(); 尤其是对安装, 卸载, 软件检测中的内部闭包函数;
+        3.2.2.所有辅助函数封装到一个统一的结构体_func_aux; 通过_func_aux.xxx()进行函数调用;
+            |-辅助函数应当包括: 字符串处理, 路径处理, 文件新建修改删除功能;
+            |-辅助函数也包括: 对list, kv_map, kvMap_info, kvMap_tool, kvMap_script结构体进行其他处理的功能;
+        3.2.3.若函数无实际或无有意义的返回值时统一采取返回vpkg_retvalu变量;
+
+
 
 reference:
     ----------------------------------------------------------------
@@ -54,49 +90,13 @@ v20261102
         |---tool; 工具文件夹
         |---script; 脚本文件夹
     >>>vpkg.py中的核心dict:
-        vpkg_info = {
-            platform: str(),
-            name: "vpkg",
-            version: str(),
-            website: str(),
-            autor: "github@vgtxc, gitee@vgtxc",
-            publish: str(),
-            description: str(),
-        }
-        vpkg_sftw = {
-            tool: {
-                name: {
-                    name: str(),
-                    version: str(),
-                    website: str(),
-                    local_path: str(),
-                    symbol_excu: str(),
-                    install: {
-                        install_path01: [download_pack01,download_pack02],
-                        install_path02: ...,
-                    },
-                    env_arg: {
-                        sys_env_name01: [add_value01,add_value02],
-                        sys_env_name02: ...,
-                    },
-                },
-                name02: {...},
-            },
-            script: {
-                name: {
-                    name: str(),
-                    version: str(),
-                    website: str(),
-                    local_path: str(),
-                    file_content: str()
-                },
-                name02: {...},
-            },
-        },
+        vpkg_info
+        vpkg_tool
+        vpkg_script
     >>>vpkg_config.txt规范
         A.严格要求缩进;
         B.禁止同行注释,只允许单行使用“#”开头注释;
-        C.条目[info->sftw,info->tool,info->script]之间无顺序要求,关键词需要严格安装顺序[platform->name->version->website->local_path->symbol_excu->install,env_arg];
+        C.条目[info->vpkg,info->tool,info->script]之间无顺序要求,关键词需要严格安装顺序[platform->name->version->website->local_path->symbol_excu->install,env_arg];
     """
     ##################################################
     ##################################################
@@ -104,8 +104,8 @@ v20261102
     # vpkg_config.txt说明
     # 1.只允许使用“#”进行单行注释
     # 2.合法的“条目(item)”
-    #   |-item_type: [info->sftw,info->tool,info->script]
-    #   |-“info->sftw”:vpkg软件信息
+    #   |-item_type: [info->vpkg,info->tool,info->script]
+    #   |-“info->vpkg”:vpkg软件信息
     #   |-“info->tool”:可安装工具信息
     #   |-“info->script”:创建的脚本信息
     # 3.“{}”:由python传入全局变量
@@ -115,8 +115,8 @@ v20261102
     #   |-{vpkg_tool} = {vpkg_root}/{platform}/tool
     #   |-{vpkg_script} = {vpkg_root}/{platform}/script
     # 3.“关键词<keyword>”:由python实现每个条目内部的自引用
-    #   |-sftw不允许内部自引用
-    #   |-sftw关键字顺序: platform,name,version,website,autor->publish->description
+    #   |-vpkg不允许内部自引用
+    #   |-vpkg关键字顺序: platform,name,version,website,autor->publish->description
     #   |-tool关键词顺序及引用层级: platform,name,version,website->local_path->symbol_excu->install->env_arg
     #   |-script关键词顺序及引用层级: platform,name,version,website->local_path->content
     #   |-只允许向前引用关键词,在python中通过按顺序替换字符实现该功能

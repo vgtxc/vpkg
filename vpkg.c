@@ -1,1986 +1,2710 @@
-//lastEdit=>2026.11.06-01:03
-//lastEdit=>2026.11.04-00:43
-//lastEdit=>2026.11.03-00:41
-//creat:2026.11.03
-// gcc -std=c99 -O2 -Wall vpkg.c -o vpkg_c.exe
-/*
-    reference: vpkg.py[2026.11.03]
-    build: llvm_mingw
-    writeby: deepseek
-    bug->安装软件A后再安装软件B,不会自动清空extra_dir,压缩包解压的clean_dir(extra_dir)失效
-*/
-/* vpkg.c - 单文件 C 实现 (对应 vpkg.py)
- * lastEdit: 2026.11.06
- * creat:    2026.11.06
- * aut:      vgtxc (port)
- * 依赖:     仅 C 标准库 + Windows API(可选 POSIX)
- */
-/*
-    deepseek prompt
-    1.需求：使用纯c实现vpkg.py的全部功能；(0)必须使用c单文件实现所有功能; (1)c与py的逻辑必须完全一致；(2)c与py变量名函数的命名规则必须完全一致，严禁随意改变大小写; (3)c禁止随意使用第三方库, 头文件尽量少; (4)c在内部使用链表实现list和dict结构, 结构体名称必须分别为str_list, kv_map，实现增删改查时直接修改链表本身而非复制链表后修改，使用函数重载功能，保证str_list与kv_map的增删改查的函数名相同; (5)c内部处结构体和辅助函数外, 一切能闭包的函数全部闭包, 最好能与py的闭包保持一致; (6)需要考虑超长路径名称;
-    2.文件说明: readme.txt为项目整体说明, vpkg.py为python源文件, vpkg_config.txt为配置文件;
-*/
-/* vpkg.c - C99 implementation of vpkg.py
- * lastEdit: 2026.11.07
- * 编译: gcc -O2 -std=c11 -o vpkg.exe vpkg.c
- */
+//lastEdit=>2026.12.04-21:04
+//creat:2026.11.15
+/* =====================================================================
+ * vpkg.c -- pure C port of vpkg.py (single file, no third-party library)
+ * build  : gcc -O2 vpkg.c -o vpkg.exe
+ *
+ * 需求对应:
+ *  2.1 单文件; 命名与 python 一致(仅 C 语法冲突处加下划线)
+ *  2.2 无第三方库; 不使用 <windows.h>; 平台差异仅头部处理一次
+ *  2.3 三大主函数 init_program / extra_config / extra_command
+ *  3.1 list/kv_map/kvMap_info/kvMap_tool/kvMap_script 有序+idx+方法内置
+ *  3.2 特殊处理统一 unique_handle(); 辅助函数统一 _func_aux
+ *  3.2.3 无意义返回值统一 vpkg_retvalu
+ *
+ * 实现要点:
+ *  A. 所有删除操作(aux_remove/aux_rmtree/clean)均采用"纯删除"语义:
+ *     不产生 .vpkg_trash_* 隔离目录; 占用时仅重试, 失败直接报错。
+ *  B. 长路径: Windows 转 L"\\?\C:\..." 宽字符, 走 CRT 宽字符接口。
+ *  C. 分卷: 通用识别 .7z.NNN/.zip.NNN/.rar.NNN/.partNNN.rar, 只解压首卷。
+ *  D. 日志: ANSI 转义序列; Win10+ 开启 VT, POSIX 用 isatty, 非终端自动降级。
+ * ===================================================================== */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <ctype.h>
-
-#ifdef _WIN32
-#include <windows.h>
-#include <direct.h>
-#include <io.h>
-#include <process.h>
-#ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
-#  define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
-#endif
-#else
-#include <unistd.h>
+#include <errno.h>
+#include <wchar.h>
+#include <time.h>
+#include <stdint.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <dirent.h>
-#endif
 
-/* ============================================================
- * 数据结构: str_list / kv_map
- * ============================================================ */
-typedef enum { VAL_STR, VAL_BOOL, VAL_DICT, VAL_LIST } val_type;
-typedef struct str_node { char *value; struct str_node *next; } str_node;
-typedef struct str_list { str_node *head, *tail; size_t size; } str_list;
-typedef struct kv_map kv_map;
-typedef struct value {
-    val_type type;
-    union { char *str; int bool_val; kv_map *dict_val; str_list *list_val; } as;
-} value;
-typedef struct kv_node { char *key; value val; struct kv_node *next; } kv_node;
-struct kv_map { kv_node *head, *tail; size_t size; };
-
-/* ============================================================
- * 基础辅助
- * ============================================================ */
-static int os_is_win(void) {
+/* ===================== 唯一的平台条件编译块 ===================== */
 #ifdef _WIN32
-    return 1;
+#  include <direct.h>
+#  include <io.h>
+#  include <process.h>
+#  define VPKG_OS_WIN 1
+#  define usleep(us)                                                          \
+    do{                                                                       \
+        clock_t _e = clock() +                                                \
+            (clock_t)((double)(us)/1000.0*CLOCKS_PER_SEC/1000.0);              \
+        while(clock() < _e){ }                                                \
+    }while(0)
+#  define mkdir(p,m)        _mkdir(p)
+#  define rmdir(p)          _rmdir(p)
+#  define setenv(k,v,o)     _putenv_s((k),(v))
+#  define fork()            (-1)
+#  define execve(a,b,c)     (-1)
+#  define _exit(x)          exit(x)
+#  define waitpid(a,b,c)    (-1)
+#  define WIFEXITED(x)      (0)
+#  define WEXITSTATUS(x)    (-1)
+#  define readlink(a,b,c)   (-1)
+#  define isatty(fd)        (0)
+   typedef int DIR;
+   struct dirent { char d_name[260]; };
+#  define opendir(p)        ((DIR*)0)
+#  define readdir(d)        ((struct dirent*)0)
+#  define closedir(d)       ((void)0)
+#  ifndef environ
+#    define environ         _environ
+#  endif
+#  ifndef VPKG_USECONDS_DEFINED
+#    define VPKG_USECONDS_DEFINED 1
+     typedef unsigned int useconds_t;
+#  endif
+   __declspec(dllimport) void* __stdcall GetStdHandle(unsigned long);
+   __declspec(dllimport) int   __stdcall GetConsoleMode(void*, unsigned long*);
+   __declspec(dllimport) int   __stdcall SetConsoleMode(void*, unsigned long);
+#  define VPKG_STD_OUTPUT_HANDLE ((unsigned long)-11)
+#  define VPKG_ENABLE_VT         0x0004UL
 #else
-    return 0;
+#  include <dirent.h>
+#  include <unistd.h>
+#  include <sys/wait.h>
+#  define VPKG_OS_WIN 0
+#  define _spawnvpe(m,f,a,e)  (-1)
+#  define _P_WAIT             0
+#  define _putenv_s(k,v)      setenv((k),(v),1)
+#  define _pgmptr             ((char*)0)
+#  define _environ            environ
+#  define _fullpath(b,p,n)    ((char*)0)
+#  define _sleep(ms)          usleep((useconds_t)(ms)*1000)
+#  define _wstat64(w,st)      (-1)
+#  define _wmkdir(w)          (-1)
+#  define _wrmdir(w)          (-1)
+#  define _wremove(w)         (-1)
+#  define _wrename(a,b)       (-1)
+#  define _wfopen(w,m)        ((FILE*)0)
+#  define _wfindfirst64(w,f)  (-1)
+#  define _wfindnext64(h,f)   (-1)
+#  define _findclose(h)       (-1)
+#  define _A_SUBDIR           0x10
+#  define _S_IFDIR            0040000
+   struct _stat64 { int st_mode; };
+   struct _wfinddata64_t { unsigned attrib; wchar_t name[260]; };
+#  define GetStdHandle(x)        ((void*)0)
+#  define GetConsoleMode(h,m)    (0)
+#  define SetConsoleMode(h,m)    (0)
+#  define VPKG_STD_OUTPUT_HANDLE ((unsigned long)0)
+#  define VPKG_ENABLE_VT         0UL
+extern char **environ;
 #endif
-}
 
-static char *xstrdup(const char *s) {
-    if (!s) return NULL;
-    size_t n = strlen(s) + 1;
-    char *p = (char *)malloc(n);
-    if (p) memcpy(p, s, n);
-    return p;
-}
+static const int vpkg_os_win = VPKG_OS_WIN;
 
-/* 修复: 不使用 va_copy —— 每次循环从 va_start 重启, 避免参数读取错位 */
-static char *xfmt(const char *fmt, ...) {
-    va_list ap;
-    size_t cap = 512;
-    char *buf = (char *)malloc(cap);
-    while (buf) {
-        va_start(ap, fmt);
-        int n = vsnprintf(buf, cap, fmt, ap);
-        va_end(ap);
-        if (n >= 0 && (size_t)n < cap) return buf;
-        free(buf);
-        cap *= 2;
-        if (cap > 65536) return xstrdup("");
-        buf = (char *)malloc(cap);
+typedef struct list         list;
+typedef struct kv_map       kv_map;
+typedef struct kvMap_info   kvMap_info;
+typedef struct kvMap_tool   kvMap_tool;
+typedef struct kvMap_script kvMap_script;
+typedef struct _func_aux_t  _func_aux_t;
+
+extern const char *vpkg_retvalu;
+extern kvMap_info   vpkg_info;
+extern kvMap_tool   vpkg_tool;
+extern kvMap_script vpkg_script;
+extern list vpkg_conf_symbol, vpkg_info_kwOrder;
+extern char *vpkg_root, *vpkg_root_system, *vpkg_root_tool,
+            *vpkg_root_script, *vpkg_root_cache, *vpkg_root_extra, *vpkg_conf_path;
+
+static void log_info(const char *fmt, ...);
+static void log_warn(const char *fmt, ...);
+static void log_erro(const char *fmt, ...);
+
+/* =====================================================================
+ * 01.基础数据结构: list
+ * ===================================================================== */
+struct list {
+    char **v; int n, cap; int idx;
+    const char *(*init)  (list *self);
+    const char *(*append)(list *self, const char *valu);
+    const char *(*insert)(list *self, int idx, const char *valu);
+    const char *(*change)(list *self, int idx, const char *valu);
+    int         (*find)  (list *self, const char *valu);
+    const char *(*delete)(list *self, int idx);
+    const char *(*print) (list *self);
+    const char *(*clear) (list *self);
+    const char *(*free)  (list *self);
+};
+static const char *list_init_impl(list *self){
+    self->v=NULL; self->n=0; self->cap=0; self->idx=-1; return vpkg_retvalu;
+}
+static const char *list_append_impl(list *self,const char *valu){
+    if(self->n==self->cap){
+        self->cap=self->cap?self->cap*2:8;
+        self->v=(char**)realloc(self->v,(size_t)self->cap*sizeof(char*));
     }
-    return xstrdup("");
+    size_t len=strlen(valu)+1;
+    self->v[self->n]=(char*)malloc(len); memcpy(self->v[self->n],valu,len);
+    self->idx=self->n; self->n++;
+    return vpkg_retvalu;
+}
+static const char *list_insert_impl(list *self,int idx,const char *valu){
+    if(idx<0||idx>self->n) return vpkg_retvalu;
+    list_append_impl(self,valu);
+    for(int i=self->n-1;i>idx;i--){ char*t=self->v[i]; self->v[i]=self->v[i-1]; self->v[i-1]=t; }
+    self->idx=idx; return vpkg_retvalu;
+}
+static const char *list_change_impl(list *self,int idx,const char *valu){
+    if(idx<0||idx>=self->n) return vpkg_retvalu;
+    free(self->v[idx]);
+    size_t len=strlen(valu)+1;
+    self->v[idx]=(char*)malloc(len); memcpy(self->v[idx],valu,len);
+    self->idx=idx; return vpkg_retvalu;
+}
+static int list_find_impl(list *self,const char *valu){
+    for(int i=0;i<self->n;i++) if(!strcmp(self->v[i],valu)){ self->idx=i; return i; }
+    self->idx=-1; return -1;
+}
+static const char *list_delete_impl(list *self,int idx){
+    if(idx<0||idx>=self->n) return vpkg_retvalu;
+    free(self->v[idx]);
+    for(int i=idx;i<self->n-1;i++) self->v[i]=self->v[i+1];
+    self->n--; self->idx=self->n?self->n-1:-1; return vpkg_retvalu;
+}
+static const char *list_print_impl(list *self){
+    for(int i=0;i<self->n;i++) log_info("list[%d] -> %s",i,self->v[i]);
+    return vpkg_retvalu;
+}
+static const char *list_clear_impl(list *self){
+    for(int i=0;i<self->n;i++) free(self->v[i]);
+    self->n=0; self->idx=-1; return vpkg_retvalu;
+}
+static const char *list_free_impl(list *self){
+    list_clear_impl(self); free(self->v); self->v=NULL; self->cap=0; return vpkg_retvalu;
+}
+static list list_new(void){
+    list l; l.v=NULL; l.n=l.cap=0; l.idx=-1;
+    l.init=list_init_impl; l.append=list_append_impl; l.insert=list_insert_impl;
+    l.change=list_change_impl; l.find=list_find_impl; l.delete=list_delete_impl;
+    l.print=list_print_impl; l.clear=list_clear_impl; l.free=list_free_impl;
+    return l;
 }
 
-static char *str_replace_all(const char *src, const char *from, const char *to) {
-    if (!src) return xstrdup("");
-    if (!from || !*from || !to) return xstrdup(src);
-    size_t lf = strlen(from), lt = strlen(to), n = 0;
-    const char *p = src;
-    while ((p = strstr(p, from)) != NULL) { n++; p += lf; }
-    size_t out_len = strlen(src) + n * (lt > lf ? lt - lf : 0) + 1;
-    char *out = (char *)malloc(out_len); if (!out) return xstrdup("");
-    char *w = out; const char *cur = src;
-    while (1) {
-        const char *hit = strstr(cur, from);
-        if (!hit) { strcpy(w, cur); break; }
-        size_t seg = (size_t)(hit - cur);
-        memcpy(w, cur, seg); w += seg;
-        memcpy(w, to, lt); w += lt;
-        cur = hit + lf;
+/* =====================================================================
+ * 01.基础数据结构: kv_map
+ * ===================================================================== */
+typedef struct { char *key; list valu; } kv_node;
+struct kv_map {
+    kv_node *v; int n, cap; int idx;
+    const char *(*init)  (kv_map *self);
+    const char *(*append)(kv_map *self,const char *key,const char *valu);
+    const char *(*insert)(kv_map *self,int idx,const char *key,const char *valu);
+    const char *(*change)(kv_map *self,const char *key,const char *valu);
+    int         (*find)  (kv_map *self,const char *key);
+    const char *(*delete)(kv_map *self,const char *key);
+    const char *(*print) (kv_map *self);
+    const char *(*free)  (kv_map *self);
+    list       *(*at)    (kv_map *self,const char *key);
+};
+static const char *kv_map_init_impl(kv_map *self){
+    self->v=NULL; self->n=0; self->cap=0; self->idx=-1; return vpkg_retvalu;
+}
+static const char *kv_map_append_impl(kv_map *self,const char *key,const char *valu){
+    int i=self->find(self,key);
+    if(i>=0){ self->v[i].valu.append(&self->v[i].valu,valu); self->idx=i; return vpkg_retvalu; }
+    if(self->n==self->cap){
+        self->cap=self->cap?self->cap*2:8;
+        self->v=(kv_node*)realloc(self->v,(size_t)self->cap*sizeof(kv_node));
     }
-    return out;
+    kv_node *e=&self->v[self->n];
+    size_t len=strlen(key)+1;
+    e->key=(char*)malloc(len); memcpy(e->key,key,len);
+    e->valu=list_new(); e->valu.append(&e->valu,valu);
+    self->idx=self->n; self->n++; return vpkg_retvalu;
+}
+static const char *kv_map_insert_impl(kv_map *self,int idx,const char *key,const char *valu){
+    if(idx<0||idx>self->n) return vpkg_retvalu;
+    kv_map_append_impl(self,key,valu);
+    for(int i=self->n-1;i>idx;i--){ kv_node t=self->v[i]; self->v[i]=self->v[i-1]; self->v[i-1]=t; }
+    self->idx=idx; return vpkg_retvalu;
+}
+static const char *kv_map_change_impl(kv_map *self,const char *key,const char *valu){
+    int i=self->find(self,key);
+    if(i<0) return kv_map_append_impl(self,key,valu);
+    self->v[i].valu.clear(&self->v[i].valu);
+    self->v[i].valu.append(&self->v[i].valu,valu);
+    self->idx=i; return vpkg_retvalu;
+}
+static int kv_map_find_impl(kv_map *self,const char *key){
+    for(int i=0;i<self->n;i++) if(!strcmp(self->v[i].key,key)){ self->idx=i; return i; }
+    self->idx=-1; return -1;
+}
+static const char *kv_map_delete_impl(kv_map *self,const char *key){
+    int i=self->find(self,key); if(i<0) return vpkg_retvalu;
+    free(self->v[i].key); self->v[i].valu.free(&self->v[i].valu);
+    for(int k=i;k<self->n-1;k++) self->v[k]=self->v[k+1];
+    self->n--; self->idx=self->n?self->n-1:-1; return vpkg_retvalu;
+}
+static const char *kv_map_print_impl(kv_map *self){
+    for(int i=0;i<self->n;i++)
+        for(int j=0;j<self->v[i].valu.n;j++)
+            log_info("kv_map[%d] %s -> %s",i,self->v[i].key,self->v[i].valu.v[j]);
+    return vpkg_retvalu;
+}
+static const char *kv_map_free_impl(kv_map *self){
+    for(int i=0;i<self->n;i++){ free(self->v[i].key); self->v[i].valu.free(&self->v[i].valu); }
+    free(self->v); self->v=NULL; self->n=self->cap=0; self->idx=-1; return vpkg_retvalu;
+}
+static list *kv_map_at_impl(kv_map *self,const char *key){
+    int i=self->find(self,key); return i<0?NULL:&self->v[i].valu;
+}
+static kv_map kv_map_new(void){
+    kv_map m; m.v=NULL; m.n=m.cap=0; m.idx=-1;
+    m.init=kv_map_init_impl; m.append=kv_map_append_impl; m.insert=kv_map_insert_impl;
+    m.change=kv_map_change_impl; m.find=kv_map_find_impl; m.delete=kv_map_delete_impl;
+    m.print=kv_map_print_impl; m.free=kv_map_free_impl; m.at=kv_map_at_impl;
+    return m;
 }
 
-static char *path_join(const char *a, const char *b) {
-    if (!a) return xstrdup(b ? b : "");
-    if (!b) return xstrdup(a);
-    size_t la = strlen(a), lb = strlen(b);
-    char *out = (char *)malloc(la + lb + 2); if (!out) return NULL;
-    memcpy(out, a, la); size_t pos = la;
-    if (la > 0 && out[la-1] != '/' && out[la-1] != '\\') out[pos++] = '/';
-    memcpy(out + pos, b, lb); out[pos + lb] = 0;
-    return out;
+/* =====================================================================
+ * 02.辅助:动态字符串 strbuf
+ * ===================================================================== */
+typedef struct { char *s; size_t n, cap; } strbuf;
+static void sb_init(strbuf *t){ t->cap=64; t->n=0; t->s=(char*)malloc(t->cap); t->s[0]=0; }
+static void sb_need(strbuf *t,size_t need){
+    if(need+1<=t->cap) return;
+    size_t c=t->cap?t->cap:64; while(c<need+1) c*=2;
+    t->s=(char*)realloc(t->s,c); t->cap=c;
 }
-static char *path_dir(const char *p) {
-    if (!p) return xstrdup("");
-    char *s = xstrdup(p); if (!s) return NULL;
-    for (long i = (long)strlen(s) - 1; i >= 0; i--)
-        if (s[i] == '/' || s[i] == '\\') { s[i] = 0; break; }
-    return s;
+static void sb_addn(strbuf *t,const char*p,size_t n){ sb_need(t,t->n+n); memcpy(t->s+t->n,p,n); t->n+=n; t->s[t->n]=0; }
+static void sb_add(strbuf *t,const char*p){ if(p) sb_addn(t,p,strlen(p)); }
+static void sb_addf(strbuf *t,const char*fmt,...){
+    va_list ap; va_start(ap,fmt);
+    char buf[4096]; int n=vsnprintf(buf,sizeof buf,fmt,ap); va_end(ap);
+    if(n>0) sb_addn(t,buf,(size_t)n);
 }
-static char *path_base(const char *p) {
-    if (!p) return xstrdup("");
-    const char *sep = strrchr(p, '/'), *sep2 = strrchr(p, '\\');
-    if (sep2 && (!sep || sep2 > sep)) sep = sep2;
-    return xstrdup(sep ? sep + 1 : p);
-}
-static int path_exists(const char *p) {
-    if (!p) return 0;
-#ifdef _WIN32
-    return _access(p, 0) == 0;
-#else
-    return access(p, F_OK) == 0;
-#endif
-}
-static int dir_exists(const char *p) {
-    if (!p || !path_exists(p)) return 0;
-#ifdef _WIN32
-    DWORD a = GetFileAttributesA(p);
-    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
-#else
-    struct stat st; if (stat(p, &st) != 0) return 0; return S_ISDIR(st.st_mode);
-#endif
-}
-static int mkdir_single(const char *p) {
-#ifdef _WIN32
-    return _mkdir(p) == 0;
-#else
-    return mkdir(p, 0755) == 0;
-#endif
-}
-static void mkdirs(const char *p) {
-    if (!p || !*p || path_exists(p)) return;
-    char *tmp = xstrdup(p); if (!tmp) return;
-    for (char *q = tmp + 1; *q; q++) {
-        if (*q == '/' || *q == '\\') { char c = *q; *q = 0; if (!path_exists(tmp)) mkdir_single(tmp); *q = c; }
+static char *sb_take(strbuf*t){ char*p=t->s; t->s=NULL; t->n=t->cap=0; return p; }
+static void sb_free(strbuf*t){ free(t->s); t->s=NULL; t->n=t->cap=0; }
+
+/* =====================================================================
+ * 02.辅助:字符串处理
+ * ===================================================================== */
+static char *aux_strdup(const char*p){ size_t n=strlen(p)+1; char*q=(char*)malloc(n); memcpy(q,p,n); return q; }
+static char *aux_replace(const char*src,const char*rep,const char*with){
+    strbuf o; sb_init(&o);
+    size_t rl=strlen(rep), wl=strlen(with), i=0, n=strlen(src);
+    if(!rl){ sb_add(&o,src); return sb_take(&o); }
+    while(i<n){
+        if(i+rl<=n && !memcmp(src+i,rep,rl)){ sb_addn(&o,with,wl); i+=rl; }
+        else { sb_addn(&o,src+i,1); i++; }
     }
-    if (!path_exists(tmp)) mkdir_single(tmp);
-    free(tmp);
+    return sb_take(&o);
 }
-static void rmtree_rec(const char *p) {
-    if (!p || !path_exists(p)) return;
-    if (dir_exists(p)) {
-#ifdef _WIN32
-        char *pat = xfmt("%s\\*", p); WIN32_FIND_DATAA fd;
-        HANDLE h = FindFirstFileA(pat, &fd); free(pat);
-        if (h != INVALID_HANDLE_VALUE) {
-            do {
-                if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
-                char *full = path_join(p, fd.cFileName); rmtree_rec(full); free(full);
-            } while (FindNextFileA(h, &fd));
-            FindClose(h);
+static void aux_replace_in(char**slot,const char*rep,const char*with){
+    char*r=aux_replace(*slot,rep,with); free(*slot); *slot=r;
+}
+static bool aux_endswith(const char*s,const char*suf){
+    size_t a=strlen(s),b=strlen(suf); return a>=b && !memcmp(s+a-b,suf,b);
+}
+static bool aux_startswith(const char*s,const char*pre){ return !strncmp(s,pre,strlen(pre)); }
+static char *aux_strip(const char*s){
+    while(*s&&isspace((unsigned char)*s)) s++;
+    const char*e=s+strlen(s);
+    while(e>s&&isspace((unsigned char)e[-1])) e--;
+    size_t n=(size_t)(e-s); char*r=(char*)malloc(n+1); memcpy(r,s,n); r[n]=0; return r;
+}
+
+/* =====================================================================
+ * 02.辅助:路径处理
+ * ===================================================================== */
+static void aux_slash(char*s){ for(;*s;++s) if(*s=='\\') *s='/'; }
+static char *aux_basename(const char*p){ const char*b=strrchr(p,'/'); return aux_strdup(b?b+1:p); }
+static char *aux_dirname(const char*p){
+    const char*b=strrchr(p,'/'); if(!b) return aux_strdup("");
+    size_t n=(size_t)(b-p); char*r=(char*)malloc(n+1); memcpy(r,p,n); r[n]=0; return r;
+}
+static char *aux_join(const char*a,const char*b){
+    strbuf t; sb_init(&t); sb_addf(&t,"%s/%s",a,b); return sb_take(&t);
+}
+static void aux_setstr(char**slot,const char*valu){ free(*slot); *slot=aux_strdup(valu); }
+/* aux_sleep: 毫秒级等待; 平台实现以闭包封装于内部 */
+static void aux_sleep(int ms){
+    void vpkg_sleep_ms(unsigned m){
+        if(vpkg_os_win){
+            clock_t end=clock()+(clock_t)((double)m*CLOCKS_PER_SEC/1000.0);
+            while(clock()<end){ }
+        } else {
+            usleep((useconds_t)m*1000);
         }
-        RemoveDirectoryA(p);
-#else
-        DIR *d = opendir(p);
-        if (d) {
-            struct dirent *e;
-            while ((e = readdir(d))) {
-                if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-                char *full = path_join(p, e->d_name); rmtree_rec(full); free(full);
-            }
-            closedir(d);
-        }
-        rmdir(p);
-#endif
+    }
+    vpkg_sleep_ms((unsigned)ms);
+}
+static wchar_t *aux_widen(const char*p){
+    size_t n=mbstowcs(NULL,p,0);
+    if(n==(size_t)-1) n=strlen(p);
+    wchar_t*w=(wchar_t*)malloc((n+1)*sizeof(wchar_t));
+    size_t k=mbstowcs(w,p,n+1);
+    if(k==(size_t)-1) w[0]=0;
+    return w;
+}
+static wchar_t *aux_wlong(const char*path){
+    if(!vpkg_os_win) return aux_widen(path);
+    if(!path||!*path) return aux_widen("");
+    char*tmp=aux_strdup(path); aux_slash(tmp);
+    strbuf o; sb_init(&o);
+    if(!strncmp(tmp,"//",2)){ sb_add(&o,"\\\\?\\UNC\\"); sb_add(&o,tmp+2); }
+    else if(((tmp[0]>='A'&&tmp[0]<='Z')||(tmp[0]>='a'&&tmp[0]<='z'))&&tmp[1]==':'){
+        sb_add(&o,"\\\\?\\"); sb_add(&o,tmp);
     } else {
-#ifdef _WIN32
-        DeleteFileA(p);
-#else
-        unlink(p);
-#endif
+        char*abs=_fullpath(NULL,tmp,32768);
+        if(abs){ aux_slash(abs);
+            if(!strncmp(abs,"//",2)){ sb_add(&o,"\\\\?\\UNC\\"); sb_add(&o,abs+2); }
+            else { sb_add(&o,"\\\\?\\"); sb_add(&o,abs); }
+            free(abs);
+        } else sb_add(&o,tmp);
     }
-}
-static char *read_whole(const char *p) {
-    if (!p) return NULL;
-    FILE *f = fopen(p, "rb"); if (!f) return NULL;
-    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
-    if (n < 0) n = 0;
-    char *buf = (char *)malloc((size_t)n + 1);
-    if (!buf) { fclose(f); return NULL; }
-    size_t r = fread(buf, 1, (size_t)n, f); buf[r] = 0;
-    fclose(f); return buf;
-}
-static int write_whole(const char *p, const char *content) {
-    if (!p) return 0;
-    FILE *f = fopen(p, "wb"); if (!f) return 0;
-    if (content) fwrite(content, 1, strlen(content), f);
-    fclose(f); return 1;
-}
-static int copy_file(const char *src, const char *dst) {
-    FILE *in = fopen(src, "rb"); if (!in) return 0;
-    FILE *out = fopen(dst, "wb"); if (!out) { fclose(in); return 0; }
-    char buf[8192]; size_t r;
-    while ((r = fread(buf, 1, sizeof(buf), in)) > 0) fwrite(buf, 1, r, out);
-    fclose(in); fclose(out); return 1;
+    free(tmp);
+    for(char*q=o.s;*q;++q) if(*q=='/') *q='\\';
+    wchar_t*w=aux_widen(o.s);
+    sb_free(&o);
+    return w;
 }
 
-/* ============================================================
- * str_list 操作
- * ============================================================ */
-static str_list *str_list_new(void) { return (str_list *)calloc(1, sizeof(str_list)); }
-static void str_list_add(str_list *l, const char *s, const value *unused);
-static int str_list_find(str_list *l, const char *s) {
-    if (!l || !s) return 0;
-    for (str_node *n = l->head; n; n = n->next)
-        if (strcmp(n->value, s) == 0) return 1;
-    return 0;
+/* =====================================================================
+ * 02.辅助:文件系统基础操作(长路径安全)
+ * ===================================================================== */
+static bool aux_exists(const char*p){
+    if(!p||!*p) return false;
+    if(vpkg_os_win){
+        wchar_t*w=aux_wlong(p);
+        struct _stat64 st; int r=_wstat64(w,&st);
+        free(w); return r==0;
+    }
+    struct stat st; return stat(p,&st)==0;
 }
-static char *str_list_get(str_list *l, size_t i) {
-    if (!l) return NULL;
-    str_node *n = l->head;
-    while (n && i--) n = n->next;
-    return n ? n->value : NULL;
+static bool aux_isdir(const char*p){
+    if(!p||!*p) return false;
+    if(vpkg_os_win){
+        wchar_t*w=aux_wlong(p);
+        struct _stat64 st; int r=_wstat64(w,&st);
+        free(w); return r==0 && (st.st_mode&_S_IFDIR);
+    }
+    struct stat st; if(stat(p,&st)) return false;
+    return (st.st_mode&S_IFMT)==S_IFDIR;
 }
-static int str_list_remove(str_list *l, const char *s) {
-    if (!l) return 0;
-    str_node *prev = NULL;
-    for (str_node *n = l->head; n; prev = n, n = n->next) {
-        if (strcmp(n->value, s) == 0) {
-            if (prev) prev->next = n->next; else l->head = n->next;
-            if (l->tail == n) l->tail = prev;
-            free(n->value); free(n); l->size--;
-            return 1;
+static bool aux_mkdir_one(const char*p){
+    if(aux_isdir(p)) return true;
+    if(vpkg_os_win){
+        wchar_t*w=aux_wlong(p);
+        int r=_wmkdir(w);
+        free(w);
+        return r==0||aux_isdir(p);
+    }
+    return mkdir(p,0755)==0||aux_isdir(p);
+}
+static bool aux_makedirs(const char*p){
+    if(!p||!*p) return false;
+    if(aux_isdir(p)) return true;
+    char*tmp=aux_strdup(p); aux_slash(tmp);
+    size_t n=strlen(tmp); while(n>1&&tmp[n-1]=='/') tmp[--n]=0;
+    for(char*q=tmp+1;*q;++q){
+        if(*q=='/'){ *q=0; aux_mkdir_one(tmp); *q='/'; }
+    }
+    bool ok=aux_mkdir_one(tmp);
+    free(tmp); return ok;
+}
+
+/* =====================================================================
+ * ★ 02.辅助:目录枚举(必须在 aux_remove/aux_rmtree 之前定义)
+ * ===================================================================== */
+/* aux_scandir: 列出目录下的一级文件与一级子目录(全路径) */
+static bool aux_scandir(const char*aim,list*files,list*dirs){
+    files->clear(files); dirs->clear(dirs);
+    if(vpkg_os_win){
+        wchar_t*w=aux_wlong(aim);
+        size_t wn=wcslen(w);
+        wchar_t*wp=(wchar_t*)malloc((wn+3)*sizeof(wchar_t));
+        wcscpy(wp,w); wcscat(wp,L"\\*");
+        struct _wfinddata64_t fd;
+        intptr_t h=_wfindfirst64(wp,&fd);
+        free(wp); free(w);
+        if(h==-1) return false;
+        do{
+            if(!wcscmp(fd.name,L".")||!wcscmp(fd.name,L"..")) continue;
+            char name[8192];
+            size_t k=wcstombs(name,fd.name,sizeof name-1);
+            if(k==(size_t)-1) continue;
+            name[k]=0;
+            char*full=aux_join(aim,name);
+            if(fd.attrib & _A_SUBDIR) dirs->append(dirs,full);
+            else files->append(files,full);
+            free(full);
+        }while(_wfindnext64(h,&fd)==0);
+        _findclose(h);
+    } else {
+        DIR*d=opendir(aim); if(!d) return false;
+        struct dirent*e;
+        while((e=readdir(d))){
+            if(!strcmp(e->d_name,".")||!strcmp(e->d_name,"..")) continue;
+            char*full=aux_join(aim,e->d_name);
+            if(aux_isdir(full)) dirs->append(dirs,full); else files->append(files,full);
+            free(full);
         }
+        closedir(d);
     }
-    return 0;
+    return true;
 }
-static size_t str_list_size(str_list *l) { return l ? l->size : 0; }
-static void str_list_free(str_list *l) {
-    if (!l) return;
-    str_node *n = l->head;
-    while (n) { str_node *nx = n->next; free(n->value); free(n); n = nx; }
-    free(l);
-}
-static void str_list_add(str_list *l, const char *s, const value *unused) {
-    (void)unused;
-    if (!l || !s) return;
-    str_node *n = (str_node *)calloc(1, sizeof(str_node));
-    if (!n) return;
-    n->value = xstrdup(s);
-    if (l->tail) l->tail->next = n; else l->head = n;
-    l->tail = n; l->size++;
-}
-
-/* ============================================================
- * kv_map 操作
- * ============================================================ */
-static kv_map *kv_map_new(void) { return (kv_map *)calloc(1, sizeof(kv_map)); }
-static void kv_map_free(kv_map *m);
-static void kv_map_add(kv_map *m, const char *k, const value *v) {
-    if (!m || !k || !v) return;
-    kv_node *n = (kv_node *)calloc(1, sizeof(kv_node));
-    if (!n) return;
-    n->key = xstrdup(k); n->val = *v;
-    if (m->tail) m->tail->next = n; else m->head = n;
-    m->tail = n; m->size++;
-}
-static int kv_map_find(kv_map *m, const char *k) {
-    if (!m || !k) return 0;
-    for (kv_node *n = m->head; n; n = n->next)
-        if (strcmp(n->key, k) == 0) return 1;
-    return 0;
-}
-static value *kv_map_get(kv_map *m, const char *k) {
-    if (!m || !k) return NULL;
-    for (kv_node *n = m->head; n; n = n->next)
-        if (strcmp(n->key, k) == 0) return &n->val;
-    return NULL;
-}
-static int kv_map_remove(kv_map *m, const char *k) {
-    if (!m) return 0;
-    kv_node *prev = NULL;
-    for (kv_node *n = m->head; n; prev = n, n = n->next) {
-        if (strcmp(n->key, k) == 0) {
-            if (prev) prev->next = n->next; else m->head = n->next;
-            if (m->tail == n) m->tail = prev;
-            free(n->key);
-            if (n->val.type == VAL_STR) free(n->val.as.str);
-            else if (n->val.type == VAL_DICT) kv_map_free(n->val.as.dict_val);
-            else if (n->val.type == VAL_LIST) str_list_free(n->val.as.list_val);
-            free(n); m->size--;
-            return 1;
+/* aux_listdir: 列出目录下的一级条目名(不含 . 与 ..) */
+static bool aux_listdir(const char*aim,list*names){
+    names->clear(names);
+    if(vpkg_os_win){
+        wchar_t*w=aux_wlong(aim);
+        size_t wn=wcslen(w);
+        wchar_t*wp=(wchar_t*)malloc((wn+3)*sizeof(wchar_t));
+        wcscpy(wp,w); wcscat(wp,L"\\*");
+        struct _wfinddata64_t fd;
+        intptr_t h=_wfindfirst64(wp,&fd);
+        free(wp); free(w);
+        if(h==-1) return false;
+        do{
+            if(!wcscmp(fd.name,L".")||!wcscmp(fd.name,L"..")) continue;
+            char name[8192];
+            size_t k=wcstombs(name,fd.name,sizeof name-1);
+            if(k==(size_t)-1) continue;
+            name[k]=0;
+            names->append(names,name);
+        }while(_wfindnext64(h,&fd)==0);
+        _findclose(h);
+    } else {
+        DIR*d=opendir(aim); if(!d) return false;
+        struct dirent*e;
+        while((e=readdir(d))){
+            if(!strcmp(e->d_name,".")||!strcmp(e->d_name,"..")) continue;
+            names->append(names,e->d_name);
         }
+        closedir(d);
     }
-    return 0;
-}
-static size_t kv_map_size(kv_map *m) { return m ? m->size : 0; }
-static void kv_map_free(kv_map *m) {
-    if (!m) return;
-    kv_node *n = m->head;
-    while (n) {
-        kv_node *nx = n->next;
-        free(n->key);
-        if (n->val.type == VAL_STR) free(n->val.as.str);
-        else if (n->val.type == VAL_DICT) kv_map_free(n->val.as.dict_val);
-        else if (n->val.type == VAL_LIST) str_list_free(n->val.as.list_val);
-        free(n); n = nx;
-    }
-    free(m);
+    return true;
 }
 
-/* ============================================================
- * 统一"重载"宏
- * ============================================================ */
-#define list_add(o, k, v)  _Generic((o), str_list*: str_list_add, kv_map*: kv_map_add)(o, k, v)
-#define list_find(o, k)    _Generic((o), str_list*: str_list_find, kv_map*: kv_map_find)(o, k)
-#define list_get(o, k)     _Generic((o), str_list*: str_list_get, kv_map*: kv_map_get)(o, k)
-#define list_remove(o, k)  _Generic((o), str_list*: str_list_remove, kv_map*: kv_map_remove)(o, k)
-#define list_size(o)       _Generic((o), str_list*: str_list_size, kv_map*: kv_map_size)(o)
-#define list_free(o)       _Generic((o), str_list*: str_list_free, kv_map*: kv_map_free)(o)
-
-/* ============================================================
- * 类型化读写
- * ============================================================ */
-static const char *_getstr(kv_map *m, const char *k) {
-    value *v = kv_map_get(m, k); return (v && v->type == VAL_STR) ? v->as.str : "";
-}
-static int _getbool(kv_map *m, const char *k) {
-    value *v = kv_map_get(m, k); return (v && v->type == VAL_BOOL) ? v->as.bool_val : 0;
-}
-static kv_map *_getdict(kv_map *m, const char *k) {
-    value *v = kv_map_get(m, k); return (v && v->type == VAL_DICT) ? v->as.dict_val : NULL;
-}
-static str_list *_getlist(kv_map *m, const char *k) {
-    value *v = kv_map_get(m, k); return (v && v->type == VAL_LIST) ? v->as.list_val : NULL;
-}
-static void _clean_val(value *v) {
-    if (v->type == VAL_STR) free(v->as.str);
-    else if (v->type == VAL_DICT) kv_map_free(v->as.dict_val);
-    else if (v->type == VAL_LIST) str_list_free(v->as.list_val);
-}
-static void _setstr(kv_map *m, const char *k, const char *s) {
-    value *v = kv_map_get(m, k);
-    if (!v) { value nv; nv.type = VAL_STR; nv.as.str = xstrdup(s ? s : ""); kv_map_add(m, k, &nv); return; }
-    _clean_val(v); v->type = VAL_STR; v->as.str = xstrdup(s ? s : "");
-}
-static void _setbool(kv_map *m, const char *k, int b) {
-    value *v = kv_map_get(m, k);
-    if (!v) { value nv; nv.type = VAL_BOOL; nv.as.bool_val = b; kv_map_add(m, k, &nv); return; }
-    _clean_val(v); v->type = VAL_BOOL; v->as.bool_val = b;
-}
-static void _setdict(kv_map *m, const char *k, kv_map *d) {
-    value *v = kv_map_get(m, k);
-    if (!v) { value nv; nv.type = VAL_DICT; nv.as.dict_val = d; kv_map_add(m, k, &nv); return; }
-    _clean_val(v); v->type = VAL_DICT; v->as.dict_val = d;
-}
-static void _setlist(kv_map *m, const char *k, str_list *l) {
-    value *v = kv_map_get(m, k);
-    if (!v) { value nv; nv.type = VAL_LIST; nv.as.list_val = l; kv_map_add(m, k, &nv); return; }
-    _clean_val(v); v->type = VAL_LIST; v->as.list_val = l;
-}
-
-/* ============================================================
- * scandir / walk / copy_tree
- * ============================================================ */
-static void scandir_paths(const char *p, str_list *files, str_list *dirs) {
-    if (!p) return;
-#ifdef _WIN32
-    char *pat = xfmt("%s\\*", p); WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(pat, &fd); free(pat);
-    if (h == INVALID_HANDLE_VALUE) return;
-    do {
-        if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
-        char *full = path_join(p, fd.cFileName);
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { if (dirs) str_list_add(dirs, full, NULL); }
-        else { if (files) str_list_add(files, full, NULL); }
-        free(full);
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
-#else
-    DIR *d = opendir(p); if (!d) return;
-    struct dirent *e;
-    while ((e = readdir(d))) {
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-        char *full = path_join(p, e->d_name);
-        struct stat st;
-        if (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) { if (dirs) str_list_add(dirs, full, NULL); }
-        else { if (files) str_list_add(files, full, NULL); }
-        free(full);
-    }
-    closedir(d);
-#endif
-}
-typedef void (*walk_cb)(const char *path, const char *fname, void *ud);
-static void walk_dir(const char *p, walk_cb cb, void *ud) {
-    if (!p || !dir_exists(p)) return;
-    str_list *files = str_list_new(), *dirs = str_list_new();
-    scandir_paths(p, files, dirs);
-    for (str_node *n = files ? files->head : NULL; n; n = n->next) {
-        char *base = path_base(n->value); cb(n->value, base, ud); free(base);
-    }
-    for (str_node *n = dirs ? dirs->head : NULL; n; n = n->next) walk_dir(n->value, cb, ud);
-    str_list_free(files); str_list_free(dirs);
-}
-static void copy_tree(const char *src, const char *dst) {
-    if (!src || !dst) return;
-    mkdirs(dst);
-    str_list *files = str_list_new(), *dirs = str_list_new();
-    scandir_paths(src, files, dirs);
-    for (str_node *n = files ? files->head : NULL; n; n = n->next) {
-        char *base = path_base(n->value);
-        char *to = path_join(dst, base);
-        copy_file(n->value, to);
-        free(base); free(to);
-    }
-    for (str_node *n = dirs ? dirs->head : NULL; n; n = n->next) {
-        char *base = path_base(n->value);
-        char *to = path_join(dst, base);
-        copy_tree(n->value, to);
-        free(base); free(to);
-    }
-    str_list_free(files); str_list_free(dirs);
-}
-
-/* ============================================================
- * 日志 / ANSI
- * ============================================================ */
-static const char *vpkg_placeHolder;
-static int _ansi_enabled = -1;
-static int _enable_ansi(void) {
-    if (!os_is_win()) return 1;
-#ifdef _WIN32
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD mode;
-    if (h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &mode)) return 0;
-    return SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) ? 1 : 0;
-#else
-    return 1;
-#endif
-}
-static void _log_color(const char *color, const char *msg) {
-    if (_ansi_enabled < 0) _ansi_enabled = _enable_ansi();
-    if (_ansi_enabled) printf("%s%s\033[0m\n", color, msg ? msg : "");
-    else printf("%s\n", msg ? msg : "");
-}
-static void log_info(const char *msg) { _log_color("\033[32m", msg); }
-static void log_warn(const char *msg) { _log_color("\033[34m", msg); }
-static void log_erro(const char *msg) { _log_color("\033[31m", msg); }
-
-/* ============================================================
- * 全局变量
- * ============================================================ */
-static char *vpkg_root;
-static char *vpkg_config_file;
-static const char *vpkg_config_default;
-static kv_map *vpkg_root_tree;
-static str_list *vpkg_config_symbol;
-static kv_map *vpkg_info;
-static str_list *vpkg_info_kwOrder;
-static kv_map *vpkg_sftw;
-static kv_map *vpkg_sftw_toolFmt;
-static kv_map *vpkg_sftw_scriptFmt;
-static str_list *vpkg_sftw_tool_kwOrder;
-static str_list *vpkg_sftw_script_kwOrder;
-static str_list *vpkg_sftw_tool_basic;
-static str_list *vpkg_cmd;
-static kv_map *vpkg_zip_ext;
-static kv_map *vpkg_download_proxy;
-
-/* ============================================================
- * init_program
- * ============================================================ */
-static void init_program(void) {
-#ifdef _WIN32
-    char exepath[4096];
-    DWORD n = GetModuleFileNameA(NULL, exepath, (DWORD)sizeof(exepath));
-    if (n > 0) {
-        for (long i = (long)n - 1; i >= 0; i--)
-            if (exepath[i] == '\\' || exepath[i] == '/') { exepath[i] = 0; break; }
-        for (char *p = exepath; *p; p++) if (*p == '\\') *p = '/';
-        vpkg_root = xstrdup(exepath);
-    } else vpkg_root = xstrdup(".");
-#else
-    char buf[4096]; ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
-    if (n > 0) {
-        buf[n] = 0;
-        for (ssize_t i = n - 1; i >= 0; i--) if (buf[i] == '/') { buf[i] = 0; break; }
-        vpkg_root = xstrdup(buf);
-    } else vpkg_root = xstrdup(".");
-#endif
-    vpkg_config_file = path_join(vpkg_root, "vpkg_config.txt");
-    vpkg_config_symbol = str_list_new();
-    str_list_add(vpkg_config_symbol, "info->sftw", NULL);
-    str_list_add(vpkg_config_symbol, "info=>sftw", NULL);
-    str_list_add(vpkg_config_symbol, "info->tool", NULL);
-    str_list_add(vpkg_config_symbol, "info=>tool", NULL);
-    str_list_add(vpkg_config_symbol, "info->script", NULL);
-    str_list_add(vpkg_config_symbol, "info=>script", NULL);
-    vpkg_info = kv_map_new();
-    { const char *ks[] = {"platform","name","version","website","autor","publish","description"};
-      for (int i = 0; i < 7; i++) _setstr(vpkg_info, ks[i], "");
-      _setbool(vpkg_info, "proxy", 0); }
-    vpkg_info_kwOrder = str_list_new();
-    { const char *ks[] = {"platform","name","version","website","autor","publish","description","proxy"};
-      for (int i = 0; i < 8; i++) str_list_add(vpkg_info_kwOrder, ks[i], NULL); }
-    vpkg_sftw = kv_map_new();
-    _setdict(vpkg_sftw, "tool", kv_map_new());
-    _setdict(vpkg_sftw, "script", kv_map_new());
-    vpkg_sftw_toolFmt = kv_map_new();
-    { const char *ks[] = {"platform","name","version","website","local_path","symbol_excu"};
-      for (int i = 0; i < 6; i++) _setstr(vpkg_sftw_toolFmt, ks[i], "");
-      _setstr(vpkg_sftw_toolFmt, "install", ""); _setstr(vpkg_sftw_toolFmt, "env_arg", "");
-      _setbool(vpkg_sftw_toolFmt, "install_statu", 0); }
-    vpkg_sftw_scriptFmt = kv_map_new();
-    { const char *ks[] = {"platform","name","version","website","local_path","content"};
-      for (int i = 0; i < 6; i++) _setstr(vpkg_sftw_scriptFmt, ks[i], "");
-      _setbool(vpkg_sftw_scriptFmt, "install_statu", 0); }
-    vpkg_sftw_tool_kwOrder = str_list_new();
-    { const char *ks[] = {"platform","name","version","website","local_path","symbol_excu","install","env_arg","install_statu"};
-      for (int i = 0; i < 9; i++) str_list_add(vpkg_sftw_tool_kwOrder, ks[i], NULL); }
-    vpkg_sftw_script_kwOrder = str_list_new();
-    { const char *ks[] = {"platform","name","version","website","local_path","content","install_statu"};
-      for (int i = 0; i < 7; i++) str_list_add(vpkg_sftw_script_kwOrder, ks[i], NULL); }
-    vpkg_sftw_tool_basic = str_list_new();
-    str_list_add(vpkg_sftw_tool_basic, "a7z", NULL);
-    str_list_add(vpkg_sftw_tool_basic, "aria2", NULL);
-    vpkg_placeHolder = "ugv";
-    vpkg_cmd = str_list_new();
-    { const char *cs[] = {"help","list","install","remove","shell","excu"};
-      for (int i = 0; i < 6; i++) str_list_add(vpkg_cmd, cs[i], NULL); }
-    vpkg_root_tree = kv_map_new();
-    _setstr(vpkg_root_tree, "root_vpkg",   "{vpkg_root}");
-    _setstr(vpkg_root_tree, "root_system", "{vpkg_root}/{platform}");
-    _setstr(vpkg_root_tree, "root_tool",   "{vpkg_root}/{platform}/tool");
-    _setstr(vpkg_root_tree, "root_script", "{vpkg_root}/{platform}/script");
-    _setstr(vpkg_root_tree, "root_cache",  "{vpkg_root}/{platform}/cache");
-    _setstr(vpkg_root_tree, "root_extra",  "{vpkg_root}/{platform}/cache/extra_dir");
-    vpkg_zip_ext = kv_map_new();
-    {
-        str_list *l;
-        l = str_list_new(); { const char *v[] = {".7z", ".zip", ".rar", ".7z.exe"}; for (int i = 0; i < 4; i++) str_list_add(l, v[i], NULL); } _setlist(vpkg_zip_ext, "single_file", l);
-        l = str_list_new(); { const char *v[] = {".7z.001", ".7z.002", ".7z.003", ".7z.004", ".7z.005", ".7z.006"}; for (int i = 0; i < 6; i++) str_list_add(l, v[i], NULL); } _setlist(vpkg_zip_ext, "multi_7z", l);
-        l = str_list_new(); { const char *v[] = {".zip.001", ".zip.002", ".zip.003", ".zip.004", ".zip.005", ".zip.006"}; for (int i = 0; i < 6; i++) str_list_add(l, v[i], NULL); } _setlist(vpkg_zip_ext, "multi_zip", l);
-        l = str_list_new(); { const char *v[] = {".part001.rar", ".part002.rar", ".part003.rar", ".part004.rar", ".part005.rar", ".part006.rar"}; for (int i = 0; i < 6; i++) str_list_add(l, v[i], NULL); } _setlist(vpkg_zip_ext, "multi_rar", l);
-        l = str_list_new(); { const char *v[] = {".7z", ".zip", ".rar", ".7z.exe", ".7z.001", ".zip.001", ".part001.rar"}; for (int i = 0; i < 7; i++) str_list_add(l, v[i], NULL); } _setlist(vpkg_zip_ext, "default", l);
-        l = str_list_new(); { const char *v[] = {".7z", ".zip", ".rar", ".7z.exe",
-            ".7z.001", ".7z.002", ".7z.003", ".7z.004", ".7z.005", ".7z.006",
-            ".zip.001", ".zip.002", ".zip.003", ".zip.004", ".zip.005", ".zip.006",
-            ".part001.rar", ".part002.rar", ".part003.rar", ".part004.rar", ".part005.rar", ".part006.rar"};
-          for (int i = 0; i < 22; i++) str_list_add(l, v[i], NULL); } _setlist(vpkg_zip_ext, "filter", l);
-    }
-    vpkg_download_proxy = kv_map_new();
-    {
-        const char *ps[][2] = {
-            {"https://github.com/","https://xget.xi-xu.me/gh/"},
-            {"https://gist.github.com/","https://xget.xi-xu.me/gist/"},
-            {"https://gitlab.com/","https://xget.xi-xu.me/gl/"},
-            {"https://gitea.com/","https://xget.xi-xu.me/gitea/"},
-            {"https://codeberg.org/","https://xget.xi-xu.me/codeberg/"},
-            {"https://sourceforge.net/","https://xget.xi-xu.me/sf/"},
-            {"https://android.googlesource.com/","https://xget.xi-xu.me/aosp/"},
-            {"https://huggingface.co/","https://xget.xi-xu.me/hf/"},
-            {"https://civitai.com/","https://xget.xi-xu.me/civitai/"},
-            {"https://registry.npmjs.org/","https://xget.xi-xu.me/npm/"},
-            {"https://pypi.org/","https://xget.xi-xu.me/pypi/"},
-            {"https://repo.anaconda.com/","https://xget.xi-xu.me/conda/"},
-            {"https://conda.anaconda.org/","https://xget.xi-xu.me/conda/community/"},
-            {"https://repo1.maven.org/","https://xget.xi-xu.me/maven/"},
-            {"https://downloads.apache.org/","https://xget.xi-xu.me/apache/"},
-            {"https://plugins.gradle.org/","https://xget.xi-xu.me/gradle/"},
-            {"https://github.com/Homebrew/","https://xget.xi-xu.me/homebrew/"},
-            {"https://rubygems.org/","https://xget.xi-xu.me/rubygems/"},
-            {"https://cran.r-project.org/","https://xget.xi-xu.me/cran/"},
-            {"https://www.cpan.org/","https://xget.xi-xu.me/cpan/"},
-            {"https://tug.ctan.org/","https://xget.xi-xu.me/ctan/"},
-            {"https://proxy.golang.org/","https://xget.xi-xu.me/golang/"},
-            {"https://api.nuget.org/","https://xget.xi-xu.me/nuget/"},
-            {"https://crates.io/","https://xget.xi-xu.me/crates/"},
-            {"https://repo.packagist.org/","https://xget.xi-xu.me/packagist/"},
-            {"https://dl.flathub.org/","https://xget.xi-xu.me/flathub/"},
-            {"https://deb.debian.org/","https://xget.xi-xu.me/debian/"},
-            {"https://archive.ubuntu.com/","https://xget.xi-xu.me/ubuntu/"},
-            {"https://mirrors.kernel.org/fedora/","https://xget.xi-xu.me/fedora/"},
-            {"https://download.rockylinux.org/","https://xget.xi-xu.me/rocky/"},
-            {"https://download.opensuse.org/","https://xget.xi-xu.me/opensuse/"},
-            {"https://geo.mirror.pkgbuild.com/","https://xget.xi-xu.me/arch/"},
-            {"https://arxiv.org/","https://xget.xi-xu.me/arxiv/"},
-            {"https://f-droid.org/","https://xget.xi-xu.me/fdroid/"},
-            {"https://updates.jenkins.io/","https://xget.xi-xu.me/jenkins/"},
-        };
-        for (int i = 0; i < (int)(sizeof(ps)/sizeof(ps[0])); i++) _setstr(vpkg_download_proxy, ps[i][0], ps[i][1]);
-    }
-
-    vpkg_config_default =
-"info->sftw\n"
-"    platform: x64-win\n"
-"    name: vpkg\n"
-"    version: v20261102\n"
-"    website: https://github.com/vgtxc/vpkg.git\n"
-"    autor: vgtxc\n"
-"    publish: None\n"
-"    description: A lightWight sftw manager!!!\n"
-"    proxy: False\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: a7z\n"
-"    version: v26.04\n"
-"    website: https://www.7-zip.org/\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/7za.exe\n"
-"    init->install\n"
-"        <local_path>=https://github.com/ip7z/7zip/releases/download/26.04/7z2604-extra.7z\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        path=<local_path>\n"
-"    over->env_arg\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: aria2\n"
-"    version: v1.37.0\n"
-"    website: https://github.com/aria2/aria2\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/aria2c.exe\n"
-"    init->install\n"
-"        <local_path>=https://github.com/aria2/aria2/releases/latest/download/aria2-1.37.0-win-64bit-build1.zip\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        aria2_home=<local_path>\n"
-"        path=<local_path>\n"
-"    over->env_arg\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: wget\n"
-"    version: v1.25.0\n"
-"    website: https://eternallybored.org/misc/wget/\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/wget.exe\n"
-"    init->install\n"
-"        <local_path>=https://eternallybored.org/misc/wget/releases/wget-1.25.0-win64.zip\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        wget_home=<local_path>\n"
-"        path=<local_path>\n"
-"    over->env_arg\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: fastCapture\n"
-"    version: v11.3\n"
-"    website: https://www.faststone.org/\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/FSCapture.exe\n"
-"    init->install\n"
-"        <local_path>=https://www.faststonesoft.net/DN/FSCapture113.zip\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        path=<local_path>\n"
-"    over->env_arg\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: sublime\n"
-"    version: v4215\n"
-"    website: https://www.sublimetext.com/\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/sublime.exe\n"
-"    init->install\n"
-"        <local_path>=https://www.sublimetext.com/download_thanks?target=win-x64-portable#direct-downloads\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        path=<local_path>\n"
-"    over->env_arg\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: ncnn_vulkan\n"
-"    version: v20250915\n"
-"    website: https://github.com/BtbN/FFmpeg-Builds\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/waifu2x-ncnn-vulkan.exe\n"
-"    init->install\n"
-"        <local_path>=https://github.com/nihui/waifu2x-ncnn-vulkan/releases/download/20250915/waifu2x-ncnn-vulkan-20250915-windows.zip\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        path=<local_path>\n"
-"    over->env_arg\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: ffmpeg\n"
-"    version: v.latest\n"
-"    website: https://github.com/BtbN/FFmpeg-Builds\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/bin/ffmpeg.exe\n"
-"    init->install\n"
-"        <local_path>=https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        path=<local_path>/bin\n"
-"    over->env_arg\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: git\n"
-"    version: v2.55.0\n"
-"    website: https://git-scm.com/\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/bin/git.exe\n"
-"    init->install\n"
-"        <local_path>=https://github.com/git-for-windows/git/releases/download/v2.55.0.windows.5/PortableGit-2.55.0.5-64-bit.7z.exe\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        path=<local_path>\n"
-"        path=<local_path>/bin\n"
-"    over->env_arg\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: pixi\n"
-"    version: v0.80.0\n"
-"    website: https://github.com/prefix-dev/pixi\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/pixi.exe\n"
-"    init->install\n"
-"        <local_path>=https://github.com/prefix-dev/pixi/releases/download/v0.80.0/pixi-x86_64-pc-windows-msvc.zip\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        path=<local_path>\n"
-"    over->env_arg\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: cmake\n"
-"    version: v4.5.0-rc1\n"
-"    website: https://github.com/Kitware/CMake\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/bin/cmake.exe\n"
-"    init->install\n"
-"        <local_path>=https://github.com/Kitware/CMake/releases/download/v4.5.0-rc1/cmake-4.5.0-rc1-windows-x86_64.zip\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        path=<local_path>/bin\n"
-"    over->env_arg\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: xmake\n"
-"    version: v3.1.1\n"
-"    website: https://github.com/xmake-io/xmake\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/xmake.exe\n"
-"    init->install\n"
-"        <local_path>=https://github.com/xmake-io/xmake/releases/download/v3.1.1/xmake-v3.1.1.win64.zip\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        path=<local_path>\n"
-"    over->env_arg\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: vcpkg\n"
-"    version: v20261016\n"
-"    website: https://github.com/microsoft/vcpkg\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/vcpkg.exe\n"
-"    init->install\n"
-"        <local_path>=https://github.com/microsoft/vcpkg/archive/refs/tags/2026.10.16.zip\n"
-"        <local_path>=https://github.com/microsoft/vcpkg-tool/releases/download/2026-09-26/vcpkg.exe\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        path=<local_path>\n"
-"        vcpkg_root=<local_path>\n"
-"        vcpkg_default_triplet=x64-mingw-static\n"
-"        vcpkg_default_host_triplet=x64-mingw-static\n"
-"        X_VCPKG_ASSET_SOURCES=x-azurl,https://mirrors.tuna.tsinghua.edu.cn/vcpkg/assets/\n"
-"        VCPKG_BINARY_SOURCES=clear;x-https,https://mirrors.tuna.tsinghua.edu.cn/vcpkg-ce/cache/,readwrite\n"
-"    over->env_arg\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: nodejs\n"
-"    version: v26.8.2\n"
-"    website: https://nodejs.org\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/node.exe\n"
-"    init->install\n"
-"        <local_path>=https://nodejs.org/dist/v26.8.2/node-v26.8.2-win-x64.zip\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        path=<local_path>\n"
-"        path=<local_path>/node_modules\n"
-"        path=<local_path>/node_pkg\n"
-"        npm_config_prefix=<local_path>/npm_pkg\n"
-"        npm_config_cache=<local_path>/npm_cache\n"
-"    over->env_arg\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: python\n"
-"    version: v3.15.2\n"
-"    website: https://www.python.org\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/python.exe\n"
-"    init->install\n"
-"        <local_path>=https://www.python.org/ftp/python/3.15.2/python-3.15.2-embed-amd64.zip\n"
-"        <local_path>=https://bootstrap.pypa.io/get-pip.py\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        path=<local_path>\n"
-"        path=<local_path>/Scripts\n"
-"    over->env_arg\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: rust\n"
-"    version: v1.98.1\n"
-"    website: https://rust-lang.org/\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/rustup-init.exe\n"
-"    init->install\n"
-"        <local_path>=https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        rustup_home=<local_path>/rustup_home\n"
-"        cargo_home=<local_path>/cargo_home\n"
-"        path=<local_path>\n"
-"        path=<local_path>/cargo_home/bin\n"
-"        path=<local_path>/rustup_home\n"
-"    over->env_arg\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: java\n"
-"    version: v27\n"
-"    website: https://www.java.com\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/bin/java.exe\n"
-"    init->install\n"
-"        <local_path>=https://download.oracle.com/java/27/latest/jdk-27_windows-x64_bin.zip\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        path=<local_path>/bin\n"
-"    over->env_arg\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: golang\n"
-"    version: v1.27.3\n"
-"    website: https://golang.google.cn/\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/bin/go.exe\n"
-"    init->install\n"
-"        <local_path>=https://go.dev/dl/go1.27.3.windows-amd64.zip\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        go_root=<local_path>\n"
-"        path=<local_path>\n"
-"    over->env_arg\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: zig\n"
-"    version: v0.17.1\n"
-"    website: https://ziglang.org/\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/zig.exe\n"
-"    init->install\n"
-"        <local_path>=https://ziglang.com.cn/download/0.17.1/zig-x86_64-windows-0.17.1.zip\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        path=<local_path>\n"
-"    over->env_arg\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: vlang\n"
-"    version: v0.5\n"
-"    website: https://vlang.io/\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/v.exe\n"
-"    init->install\n"
-"        <local_path>=https://github.com/vlang/v/releases/latest/download/v_windows.zip\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        path=<local_path>\n"
-"    over->env_arg\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: lua\n"
-"    version: v5.5.0\n"
-"    website: https://www.lua.org/\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/lua55.exe\n"
-"    init->install\n"
-"        <local_path>=https://xget.xi-xu.me/sf/projects/luabinaries/files/5.5.0/Tools%20Executables/lua-5.5.0_Win64_bin.zip\n"
-"        <local_path>=https://xget.xi-xu.me/sf/projects/luabinaries/files/5.5.0/Windows%20Libraries/Static/lua-5.5.0_Win64_mingw6_lib.zip\n"
-"        <local_path>=https://github.com/luarocks/luarocks/releases/download/v3.12.2/luarocks-3.12.2-windows-64.zip\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        luarocks_config=<local_path>/config.lua\n"
-"        path=<local_path>\n"
-"    over->env_arg\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: mingw_w64\n"
-"    version: v16.2.0\n"
-"    website: https://github.com/niXman/mingw-builds-binaries\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/bin/gcc.exe\n"
-"    init->install\n"
-"        <local_path>=https://github.com/niXman/mingw-builds-binaries/releases/download/16.2.0-rt_v14-rev1/x86_64-16.2.0-release-posix-seh-ucrt-rt_v14-rev1.7z\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        path=<local_path>/bin\n"
-"    over->env_arg\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: llvm_mingw\n"
-"    version: v20260908\n"
-"    website: https://github.com/mstorsjo/llvm-mingw\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/bin/gcc.exe\n"
-"    init->install\n"
-"        <local_path>=https://github.com/mstorsjo/llvm-mingw/releases/download/20260908/llvm-mingw-20260908-ucrt-x86_64.zip\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        path=<local_path>/bin\n"
-"    over->env_arg\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: llvm_msvc\n"
-"    version: v777.3.1\n"
-"    website: https://github.com/aftermathlabs/llvm-msvc\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/bin/clang-cl.exe\n"
-"    init->install\n"
-"        <local_path>=https://github.com/aftermathlabs/llvm-msvc/releases/download/llvm-msvc-v777.3.1/windows-wrapper-llvm-msvc-PDB.zip.001\n"
-"        <local_path>=https://github.com/aftermathlabs/llvm-msvc/releases/download/llvm-msvc-v777.3.1/windows-wrapper-llvm-msvc-PDB.zip.002\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        path=<local_path>/bin\n"
-"    over->env_arg\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: llvm_winlibs\n"
-"    version: v16.2.0\n"
-"    website: https://github.com/brechtsanders/winlibs_mingw\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/bin/gcc.exe\n"
-"    init->install\n"
-"        <local_path>=https://github.com/brechtsanders/winlibs_mingw/releases/download/16.2.0posix-23.1.3-14.0.0-ucrt-r3/winlibs-x86_64-posix-seh-gcc-16.2.0-llvm-23.1.3-mingw-w64ucrt-14.0.0-r3.7z\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        path=<local_path>/bin\n"
-"    over->env_arg\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: mingw_winlibs\n"
-"    version: v16.2.0\n"
-"    website: https://github.com/brechtsanders/winlibs_mingw\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/bin/gcc.exe\n"
-"    init->install\n"
-"        <local_path>=https://github.com/brechtsanders/winlibs_mingw/releases/download/16.2.0posix-23.1.3-14.0.0-ucrt-r3/winlibs-x86_64-posix-seh-gcc-16.2.0-mingw-w64ucrt-14.0.0-r3.7z\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        path=<local_path>/bin\n"
-"    over->env_arg\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: llvm_qt\n"
-"    version: v6.11.2\n"
-"    website: https://github.com/yuanpeirong/buildQt\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/bin/qmake.exe\n"
-"    init->install\n"
-"        <local_path>=https://github.com/yuanpeirong/buildQt/releases/download/Qt6.11.2_rev0/Qt_6.11.2-static-Release_llvm-mingw22.1.8_64_UCRT.7z\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        path=<local_path>/bin\n"
-"    over->env_arg\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: mingw_qt\n"
-"    version: v6.11.2\n"
-"    website: https://github.com/yuanpeirong/buildQt\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/bin/qmake.exe\n"
-"    init->install\n"
-"        <local_path>=https://github.com/yuanpeirong/buildQt/releases/download/Qt6.11.2_rev0/Qt_6.11.2-static-Release_mingw1620_64_UCRT.7z\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        path=<local_path>/bin\n"
-"    over->env_arg\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: msvc_qt\n"
-"    version: v6.11.2\n"
-"    website: https://github.com/yuanpeirong/buildQt\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/bin/qmake.exe\n"
-"    init->install\n"
-"        <local_path>=https://github.com/yuanpeirong/buildQt/releases/download/Qt6.11.2_rev0/Qt_6.11.2-static-Release_msvc2026_64.7z\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        path=<local_path>/bin\n"
-"    over->env_arg\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: motrix\n"
-"    version: v2.2.1\n"
-"    website: https://motrix.app/zh/\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/Motrix.exe\n"
-"    init->install\n"
-"        <local_path>=https://dl.motrix.app/releases/Motrix-2.2.1-win.zip\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        path=<local_path>\n"
-"    over->env_arg\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: ScreenCapture\n"
-"    version: v2.5.15\n"
-"    website: https://github.com/xland/ScreenCapture\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/ScreenCapture.exe\n"
-"    init->install\n"
-"        <local_path>=https://github.com/xland/ScreenCapture/releases/download/2.5.15/ScreenCapture.exe\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        path=<local_path>\n"
-"    over->env_arg\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: sharex\n"
-"    version: v22.1.0\n"
-"    website: https://github.com/ShareX/ShareX\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/ShareX.exe\n"
-"    init->install\n"
-"        <local_path>=https://github.com/ShareX/ShareX/releases/download/v22.1.0/ShareX-22.1.0-portable-x64.zip\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        path=<local_path>\n"
-"    over->env_arg\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: FlClash\n"
-"    version: v0.9.2\n"
-"    website: https://github.com/chen08209/FlClash\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/FlClash.exe\n"
-"    init->install\n"
-"        <local_path>=https://github.com/chen08209/FlClash/releases/download/v0.9.2/FlClash-0.9.2-windows-amd64.zip\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        path=<local_path>\n"
-"    over->env_arg\n"
-"info->tool\n"
-"    platform: x64-win\n"
-"    name: v2rayN\n"
-"    version: v7.25.6\n"
-"    website: https://github.com/2dust/v2rayN\n"
-"    local_path: {vpkg_tool}/<name>/<version>\n"
-"    symbol_excu: <local_path>/v2rayN.exe\n"
-"    init->install\n"
-"        <local_path>=https://github.com/2dust/v2rayN/releases/download/7.25.6/v2rayN-windows-64.zip\n"
-"    over->install\n"
-"    init->env_arg\n"
-"        path=<local_path>\n"
-"    over->env_arg\n"
-"info->script\n"
-"    platform: x64-win\n"
-"    name: unproxy.bat\n"
-"    version: 1.0\n"
-"    website: void\n"
-"    local_path: {vpkg_script}\n"
-"    init->content\n"
-"        @echo off\n"
-"        set http_proxy=\n"
-"        set https_proxy=\n"
-"        echo info-}remove the proxy\n"
-"    over->content\n"
-"info->script\n"
-"    platform: x64-win\n"
-"    name: proxy_clash.bat\n"
-"    version: v1.0\n"
-"    website: void\n"
-"    local_path: {vpkg_script}\n"
-"    init->content\n"
-"        @echo off\n"
-"        set http_proxy=127.0.0.1:7890\n"
-"        set https_proxy=127.0.0.1:7890\n"
-"        echo info-}set the proxy to http://127.0.0.1:7890\n"
-"    over->content\n"
-"info->script\n"
-"    platform: x64-win\n"
-"    name: proxy_v2ray.bat\n"
-"    version: v1.0\n"
-"    website: void\n"
-"    local_path: {vpkg_script}\n"
-"    init->content\n"
-"        @echo off\n"
-"        set http_proxy=127.0.0.1:7880\n"
-"        set https_proxy=127.0.0.1:7880\n"
-"        echo info-}set the proxy to http://127.0.0.1:7880\n"
-"    over->content\n";
-}
-
-/* ============================================================
- * extra_config
- * ============================================================ */
-static char *_resolve_placeholders(const char *text, const char *platform, const char *name,
-                                   const char *version, const char *local_path) {
-    if (!text) return NULL;
-    char *cur = xstrdup(text);
-    const char *ks[] = {"{vpkg_root}","{vpkg_system}","{vpkg_tool}","{vpkg_script}","{vpkg_cache}",
-                        "<platform>","<name>","<version>","<website>","<local_path>","<symbol_excu>"};
-    const char *vs[] = {
-        _getstr(vpkg_root_tree, "root_vpkg"), _getstr(vpkg_root_tree, "root_system"),
-        _getstr(vpkg_root_tree, "root_tool"), _getstr(vpkg_root_tree, "root_script"),
-        _getstr(vpkg_root_tree, "root_cache"),
-        platform, name, version, version, local_path, local_path
-    };
-    for (int i = 0; i < 11; i++) { char *n = str_replace_all(cur, ks[i], vs[i]); free(cur); cur = n; }
-    return cur;
-}
-static void _syntax_panic(const char *head, str_list *block) {
-    const char *seg = strstr(head, "->");
-    log_erro(xfmt("erro->func:<extra_config>...config file “%s” syntax panic!!!", seg ? seg + 2 : head));
-    log_erro("...source config_file part as follow...");
-    { size_t total = 1; str_node *n = block->head;
-      while (n) { total += strlen(n->value) + 1; n = n->next; }
-      char *buf = (char *)calloc(1, total);
-      n = block->head;
-      while (n) { if (n != block->head) strcat(buf, "\n"); strcat(buf, n->value); n = n->next; }
-      log_warn(buf); free(buf); }
-    log_erro("...source config_file part over...");
-}
-/* value 前后都 trim, 去掉 '    platform: x64-win' 中 ':' 后的前导空格 */
-static char *_extract_value(const char *line, const char *prefix) {
-    const char *val = line + strlen(prefix);
-    const char *e = val + strlen(val);
-    while (e > val && isspace((unsigned char)e[-1])) e--;
-    while (val < e && isspace((unsigned char)*val)) val++;
-    size_t len = (size_t)(e - val);
-    char *trimmed = (char *)malloc(len + 1);
-    memcpy(trimmed, val, len); trimmed[len] = 0;
-    return trimmed;
-}
-static int _parse_sftw_block(str_list *block) {
-    const char *expected[] = {"platform","name","version","website","autor","publish","description","proxy"};
-    if (str_list_size(block) < 9) { _syntax_panic(str_list_get(block, 0), block); return 0; }
-    kv_map *kv = kv_map_new();
-    for (int i = 0; i < 8; i++) {
-        char *prefix = xfmt("    %s:", expected[i]);
-        const char *line = str_list_get(block, (size_t)i + 1);
-        if (!line || strncmp(line, prefix, strlen(prefix)) != 0) {
-            free(prefix); kv_map_free(kv);
-            _syntax_panic(str_list_get(block, 0), block);
-            return 0;
+/* =====================================================================
+ * ★ 02.辅助:纯删除语义(必须在 aux_scandir 之后定义)
+ * aux_remove / aux_rmtree / aux_clean_strict 均不产生 .vpkg_trash_*
+ * ===================================================================== */
+/* aux_remove: 删除单个文件(纯删除, 无隔离兜底) */
+static bool aux_remove(const char*p){
+    if(!aux_exists(p)) return true;
+    for(int i=0;i<8;i++){
+        if(vpkg_os_win){
+            wchar_t*w=aux_wlong(p);
+            int r=_wremove(w);
+            free(w);
+            if(r==0) return true;
+        } else {
+            if(remove(p)==0||errno==ENOENT) return true;
         }
-        char *trimmed = _extract_value(line, prefix);
-        _setstr(kv, expected[i], trimmed);
-        free(trimmed); free(prefix);
+        aux_sleep(100);
     }
-    for (str_node *kn = vpkg_info_kwOrder->head; kn; kn = kn->next) {
-        const char *key = kn->value;
-        const char *value = _getstr(kv, key);
-        if (!strcmp(key, "proxy")) {
-            int b = (!strcmp(value,"True") || !strcmp(value,"true") || !strcmp(value,"T") ||
-                     !strcmp(value,"t")    || !strcmp(value,"1"));
-            _setbool(vpkg_info, key, b);
-            continue;
-        }
-        _setstr(vpkg_info, key, value);
-    }
-    kv_map_free(kv);
-    return 1;
+    log_erro("erro->file busy, can not delete...>%s<",p);
+    return false;
 }
-static int _parse_tool_block(str_list *block) {
-    const char *pre[] = {"platform","name","version","website","local_path","symbol_excu"};
-    if (str_list_size(block) < 9) { _syntax_panic(str_list_get(block, 0), block); return 0; }
-    kv_map *common = kv_map_new();
-    for (int i = 0; i < 6; i++) {
-        char *prefix = xfmt("    %s:", pre[i]);
-        const char *line = str_list_get(block, (size_t)i + 1);
-        if (!line || strncmp(line, prefix, strlen(prefix)) != 0) {
-            free(prefix); kv_map_free(common);
-            _syntax_panic(str_list_get(block, 0), block);
-            return 0;
-        }
-        char *trimmed = _extract_value(line, prefix);
-        _setstr(common, pre[i], trimmed);
-        free(trimmed); free(prefix);
+/* aux_rmtree: 递归删除目录树(纯删除, 无隔离兜底) */
+static bool aux_rmtree(const char*aim){
+    if(!aux_exists(aim)) return true;
+    if(!aux_isdir(aim))  return aux_remove(aim);
+    list f=list_new(), d=list_new();
+    aux_scandir(aim,&f,&d);
+    bool ok=true;
+    for(int i=0;i<f.n&&ok;i++) if(!aux_remove(f.v[i])) ok=false;
+    for(int i=0;i<d.n&&ok;i++) if(!aux_rmtree(d.v[i])) ok=false;
+    f.free(&f); d.free(&d);
+    if(!ok) return false;
+    if(vpkg_os_win){
+        wchar_t*w=aux_wlong(aim);
+        int r=_wrmdir(w); free(w);
+        if(r!=0 && errno!=ENOENT){ log_erro("erro->rmdir failed...>%s<",aim); return false; }
+    } else {
+        if(rmdir(aim)!=0 && errno!=ENOENT){ log_erro("erro->rmdir failed...>%s<",aim); return false; }
     }
-    kv_map *install = kv_map_new(), *env_arg = kv_map_new();
-    const char *state = NULL;
-    for (size_t i = 7; i < str_list_size(block); i++) {
-        const char *line = str_list_get(block, i);
-        const char *s = line;
-        while (*s && isspace((unsigned char)*s)) s++;
-        size_t elen = strlen(s);
-        while (elen && isspace((unsigned char)s[elen-1])) elen--;
-        if (elen == 13 && !strncmp(s, "init->install", 13)) { state = "install"; continue; }
-        if (elen == 13 && !strncmp(s, "over->install", 13)) { state = NULL; continue; }
-        if (elen == 13 && !strncmp(s, "init->env_arg", 13)) { state = "env_arg"; continue; }
-        if (elen == 13 && !strncmp(s, "over->env_arg", 13)) { state = NULL; continue; }
-        if (elen == 0) continue;
-        if (state) {
-            const char *eq = memchr(s, '=', elen);
-            if (!eq) { kv_map_free(common); kv_map_free(install); kv_map_free(env_arg); _syntax_panic(str_list_get(block, 0), block); return 0; }
-            size_t klen = (size_t)(eq - s);
-            while (klen && isspace((unsigned char)s[klen-1])) klen--;
-            char *k = (char *)malloc(klen + 1); memcpy(k, s, klen); k[klen] = 0;
-            const char *vs = eq + 1;
-            while (*vs && isspace((unsigned char)*vs)) vs++;
-            const char *ve = vs + strlen(vs);
-            while (ve > vs && isspace((unsigned char)ve[-1])) ve--;
-            size_t vlen = (size_t)(ve - vs);
-            char *v = (char *)malloc(vlen + 1); memcpy(v, vs, vlen); v[vlen] = 0;
-            kv_map *target = (!strcmp(state, "install")) ? install : env_arg;
-            str_list *lst = _getlist(target, k);
-            if (!lst) { lst = str_list_new(); _setlist(target, k, lst); }
-            str_list_add(lst, v, NULL);
+    return true;
+}
+/* aux_real_rmtree: 与 aux_rmtree 语义相同(纯删除), 保留符号供 _func_aux 兼容 */
+static bool aux_real_rmtree(const char*aim){
+    return aux_rmtree(aim);
+}
+/* aux_purge_trash: 机会性回收历史 .vpkg_trash_* 残留(当前版本不再产生新 trash) */
+static void aux_purge_trash(const char*root){
+    if(!aux_isdir(root)) return;
+    list f=list_new(), d=list_new();
+    aux_scandir(root,&f,&d);
+    for(int i=0;i<d.n;i++){
+        char*b=aux_basename(d.v[i]);
+        if(!strncmp(b,".vpkg_trash_",12)) aux_rmtree(d.v[i]);
+        free(b);
+    }
+    for(int i=0;i<f.n;i++){
+        char*b=aux_basename(f.v[i]);
+        if(!strncmp(b,".vpkg_trash_",12)) aux_remove(f.v[i]);
+        free(b);
+    }
+    f.free(&f); d.free(&d);
+}
+/* aux_clean_dir: 保证 aim_path 存在且为空(纯删除 + 重建 + 校验, 最多三轮) */
+static bool aux_clean_dir(const char*aim_path){
+    if(!aux_exists(aim_path)){
+        bool ok=aux_makedirs(aim_path);
+        if(ok) log_warn("warn->creat the dir...>%s<",aim_path);
+        return ok;
+    }
+    for(int round=0;round<3;round++){
+        if(aux_rmtree(aim_path)){
+            aux_makedirs(aim_path);
+            if(aux_isdir(aim_path)){
+                list f=list_new(), d=list_new();
+                aux_scandir(aim_path,&f,&d);
+                int real=f.n+d.n;
+                f.free(&f); d.free(&d);
+                if(real==0){ log_warn("warn->clean the dir...>%s<",aim_path); return true; }
+            }
+        }
+        aux_sleep(150);
+    }
+    log_erro("erro->clean dir failed, residual exists...>%s<",aim_path);
+    return false;
+}
+/* aux_clean_strict: clean 命令专用(纯删除, 与 aux_clean_dir 语义一致) */
+static bool aux_clean_strict(const char*aim_path){
+    return aux_clean_dir(aim_path);
+}
+
+/* =====================================================================
+ * ★ 原 extra_command 内的四个闭包, 现统一并入 _func_aux
+ * (aux_get_stop_dir 依赖 aux_listdir, 故放在目录枚举之后)
+ * ===================================================================== */
+static void aux_get_file_and_dir(const char*aim_path,list*file_list,list*dir_list){
+    *file_list=list_new(); *dir_list=list_new();
+    aux_scandir(aim_path,file_list,dir_list);
+}
+static void aux_get_differ_item(list*listA,list*listB,list*out){
+    *out=list_new();
+    for(int i=0;i<listB->n;i++)
+        if(listA->find(listA,listB->v[i])<0) out->append(out,listB->v[i]);
+}
+static char *aux_get_stop_dir(const char*aim_path){
+    char*current=aux_strdup(aim_path);
+    for(;;){
+        list names=list_new(); aux_listdir(current,&names);
+        list entries=list_new(), subdirs=list_new();
+        for(int i=0;i<names.n;i++){
+            if(names.v[i][0]=='.') continue;
+            entries.append(&entries,names.v[i]);
+            char*full=aux_join(current,names.v[i]);
+            if(aux_isdir(full)) subdirs.append(&subdirs,names.v[i]);
+            free(full);
+        }
+        bool go=(entries.n==1&&subdirs.n==1);
+        if(go){ char*nx=aux_join(current,subdirs.v[0]); free(current); current=nx; }
+        names.free(&names); entries.free(&entries); subdirs.free(&subdirs);
+        if(!go) return current;
+    }
+}
+
+/* =====================================================================
+ * 02.辅助:文件读写 / 拷贝 / 移动
+ * ===================================================================== */
+static FILE *aux_fopen(const char*p,const char*mode){
+    if(vpkg_os_win){
+        wchar_t*w=aux_wlong(p);
+        wchar_t wm[16]; size_t k=mbstowcs(wm,mode,15); wm[k]=0;
+        FILE*f=_wfopen(w,wm);
+        free(w); return f;
+    }
+    return fopen(p,mode);
+}
+static char *aux_read(const char*p){
+    FILE*f=aux_fopen(p,"rb"); if(!f) return NULL;
+    strbuf t; sb_init(&t); char buf[65536]; size_t k;
+    while((k=fread(buf,1,sizeof buf,f))>0) sb_addn(&t,buf,k);
+    fclose(f); return sb_take(&t);
+}
+static bool aux_write(const char*p,const char*content){
+    char*par=aux_dirname(p); aux_makedirs(par); free(par);
+    FILE*f=NULL;
+    for(int i=0;i<12&&!f;i++){ f=aux_fopen(p,"wb"); if(!f) aux_sleep(120); }
+    if(!f){ log_erro("erro->file busy, can not write...>%s<",p); return false; }
+    size_t n=strlen(content); bool ok=fwrite(content,1,n,f)==n;
+    fclose(f); return ok;
+}
+static bool aux_copyfile(const char*src,const char*dst){
+    FILE*fi=aux_fopen(src,"rb"); if(!fi) return false;
+    FILE*fo=NULL;
+    for(int i=0;i<12&&!fo;i++){ fo=aux_fopen(dst,"wb"); if(!fo) aux_sleep(120); }
+    if(!fo){ fclose(fi); log_erro("erro->file busy...>%s<",dst); return false; }
+    char buf[65536]; size_t k; bool ok=true;
+    while((k=fread(buf,1,sizeof buf,fi))>0) if(fwrite(buf,1,k,fo)!=k){ ok=false; break; }
+    fclose(fi); fclose(fo); return ok;
+}
+static bool aux_copytree(const char*src,const char*dst){
+    if(!aux_makedirs(dst)) return false;
+    list f=list_new(), d=list_new();
+    aux_scandir(src,&f,&d);
+    bool ok=true;
+    for(int i=0;i<f.n&&ok;i++){ char*b=aux_basename(f.v[i]); char*t=aux_join(dst,b); ok=aux_copyfile(f.v[i],t); free(b); free(t); }
+    for(int i=0;i<d.n&&ok;i++){ char*b=aux_basename(d.v[i]); char*t=aux_join(dst,b); ok=aux_copytree(d.v[i],t); free(b); free(t); }
+    f.free(&f); d.free(&d); return ok;
+}
+static bool aux_rename(const char*src,const char*dst){
+    for(int i=0;i<10;i++){
+        if(vpkg_os_win){
+            wchar_t*ws=aux_wlong(src); wchar_t*wd=aux_wlong(dst);
+            int r=_wrename(ws,wd);
+            free(ws); free(wd);
+            if(r==0) return true;
+        } else {
+            if(rename(src,dst)==0) return true;
+        }
+        aux_sleep(120);
+    }
+    if(aux_isdir(src)){ if(aux_copytree(src,dst)) return aux_rmtree(src); }
+    else if(aux_copyfile(src,dst)) return aux_remove(src);
+    log_erro("erro->move failed...>%s< -> >%s<",src,dst);
+    return false;
+}
+static int aux_run(char *const argv[], char *const envp[]){
+    if(vpkg_os_win){
+        intptr_t rc=_spawnvpe(_P_WAIT,argv[0],
+                              (const char *const *)argv,
+                              (const char *const *)envp);
+        return (int)rc;
+    }
+    pid_t pid=fork();
+    if(pid<0) return -1;
+    if(pid==0){ execve(argv[0],argv,envp?envp:environ); _exit(127); }
+    int st=0; waitpid(pid,&st,0);
+    return WIFEXITED(st)?WEXITSTATUS(st):-1;
+}
+
+/* =====================================================================
+ * 02.辅助:list / kv_map / 分卷 通用处理
+ * ===================================================================== */
+static bool aux_list_has(list*l,const char*v){ return l->find(l,v)>=0; }
+static const char *aux_kv_first(kv_map*m,const char*key){
+    list*l=m->at(m,key); return (l&&l->n)?l->v[0]:"";
+}
+static const char *aux_kv_join(kv_map*m,const char*key){
+    strbuf t; sb_init(&t);
+    list*l=m->at(m,key);
+    if(l) for(int i=0;i<l->n;i++){ if(i) sb_add(&t,";"); sb_add(&t,l->v[i]); }
+    return sb_take(&t);
+}
+static bool aux_is_volume(const char*name){
+    size_t n=strlen(name);
+    if(n>9 && !memcmp(name+n-4,".rar",4)){
+        const char*dot=name+n-4; const char*p=dot-1; int dig=0;
+        while(p>name&&isdigit((unsigned char)*p)){ p--; dig++; }
+        if(dig>=1 && (size_t)(p-name)+1>=5 && !memcmp(p-4,".part",5)) return true;
+    }
+    const char*dot=strrchr(name,'.');
+    if(!dot||dot==name) return false;
+    const char*p=dot+1; if(!*p) return false;
+    for(const char*q=p;*q;++q) if(!isdigit((unsigned char)*q)) return false;
+    size_t head=(size_t)(dot-name);
+    if(head>=3 && !memcmp(dot-3,".7z",3))  return true;
+    if(head>=4 && !memcmp(dot-4,".zip",4)) return true;
+    if(head>=4 && !memcmp(dot-4,".rar",4)) return true;
+    return false;
+}
+static char *aux_volume_first(const char*path){
+    char*base=aux_basename(path);
+    if(!aux_is_volume(base)){ free(base); return NULL; }
+    char*dir=aux_dirname(path); char*first=NULL;
+    size_t n=strlen(base);
+    if(n>4 && !memcmp(base+n-4,".rar",4)){
+        char*dot=base+n-4; char*p=dot-1;
+        while(p>base&&isdigit((unsigned char)*p)) p--;
+        size_t pre=(size_t)(p-base)+1;
+        strbuf t; sb_init(&t); sb_addn(&t,base,pre); sb_add(&t,"001.rar");
+        first=aux_join(dir,t.s); sb_free(&t);
+    } else {
+        char*dot=strrchr(base,'.');
+        size_t pre=(size_t)(dot-base);
+        strbuf t; sb_init(&t); sb_addn(&t,base,pre); sb_add(&t,".001");
+        first=aux_join(dir,t.s); sb_free(&t);
+    }
+    free(base); free(dir);
+    return first;
+}
+
+/* =====================================================================
+ * ★ _func_aux:统一辅助函数结构体
+ * ===================================================================== */
+struct _func_aux_t {
+    char *(*strdup)(const char*);
+    char *(*replace)(const char*,const char*,const char*);
+    void  (*replace_in)(char**,const char*,const char*);
+    bool  (*endswith)(const char*,const char*);
+    bool  (*startswith)(const char*,const char*);
+    char *(*strip)(const char*);
+    void  (*slash)(char*);
+    char *(*basename)(const char*);
+    char *(*dirname)(const char*);
+    char *(*join)(const char*,const char*);
+    void  (*setstr)(char**,const char*);
+    bool  (*exists)(const char*);
+    bool  (*isdir)(const char*);
+    bool  (*makedirs)(const char*);
+    bool  (*scandir)(const char*,list*,list*);
+    bool  (*listdir)(const char*,list*);
+    bool  (*rmtree)(const char*);
+    bool  (*remove)(const char*);
+    bool  (*copyfile)(const char*,const char*);
+    bool  (*copytree)(const char*,const char*);
+    bool  (*rename)(const char*,const char*);
+    char *(*read)(const char*);
+    bool  (*write)(const char*,const char*);
+    int   (*run)(char*const[],char*const[]);
+    bool  (*clean_dir)(const char*);
+    void  (*get_file_and_dir)(const char*,list*,list*);
+    void  (*get_differ_item)(list*,list*,list*);
+    char *(*get_stop_dir)(const char*);
+    bool  (*list_has)(list*,const char*);
+    const char *(*kv_first)(kv_map*,const char*);
+    const char *(*kv_join)(kv_map*,const char*);
+    bool  (*is_volume)(const char*);
+    char *(*volume_first)(const char*);
+    void  (*purge_trash)(const char*);
+    bool  (*real_rmtree)(const char*);
+    bool  (*clean_strict)(const char*);
+};
+static _func_aux_t _func_aux = {
+    aux_strdup, aux_replace, aux_replace_in, aux_endswith, aux_startswith, aux_strip,
+    aux_slash, aux_basename, aux_dirname, aux_join, aux_setstr,
+    aux_exists, aux_isdir, aux_makedirs, aux_scandir, aux_listdir,
+    aux_rmtree, aux_remove, aux_copyfile, aux_copytree, aux_rename,
+    aux_read, aux_write, aux_run,
+    aux_clean_dir, aux_get_file_and_dir, aux_get_differ_item, aux_get_stop_dir,
+    aux_list_has, aux_kv_first, aux_kv_join,
+    aux_is_volume, aux_volume_first, aux_purge_trash,
+    aux_real_rmtree, aux_clean_strict
+};
+
+/* =====================================================================
+ * 03.日志封装(ANSI 彩色输出)
+ * ===================================================================== */
+static int g_color_mode = -1;
+static void color_init(void){
+    if(g_color_mode != -1) return;
+    g_color_mode = 0;
+    if(vpkg_os_win){
+        void *h = GetStdHandle(VPKG_STD_OUTPUT_HANDLE);
+        unsigned long mode = 0;
+        if(h && h != (void*)(long)-1 && GetConsoleMode(h,&mode)){
+            if(SetConsoleMode(h, mode | VPKG_ENABLE_VT)) g_color_mode = 1;
+        }
+    } else {
+        if(isatty(1)) g_color_mode = 1;
+    }
+}
+static void color_set(int ansi){
+    color_init();
+    if(g_color_mode == 1) printf("\033[%dm", ansi);
+}
+static void color_reset(void){
+    if(g_color_mode == 1) fputs("\033[0m", stdout);
+}
+static void log_info(const char*fmt,...){
+    va_list ap; color_set(32); fputs("[INFO] ",stdout);
+    va_start(ap,fmt); vprintf(fmt,ap); va_end(ap);
+    color_reset(); putchar('\n'); fflush(stdout);
+}
+static void log_warn(const char*fmt,...){
+    va_list ap; color_set(34); fputs("[WARN] ",stdout);
+    va_start(ap,fmt); vprintf(fmt,ap); va_end(ap);
+    color_reset(); putchar('\n'); fflush(stdout);
+}
+static void log_erro(const char*fmt,...){
+    va_list ap; color_set(31); fputs("[ERRO] ",stdout);
+    va_start(ap,fmt); vprintf(fmt,ap); va_end(ap);
+    color_reset(); putchar('\n'); fflush(stdout);
+}
+
+/* =====================================================================
+ * 04.进阶数据结构: kvMap_info
+ * ===================================================================== */
+struct kvMap_info {
+    kv_map data; int idx;
+    const char *(*init)(kvMap_info*);
+    const char *(*append)(kvMap_info*,const char*,const char*);
+    const char *(*insert)(kvMap_info*,int,const char*,const char*);
+    const char *(*change)(kvMap_info*,const char*,const char*);
+    int         (*find)(kvMap_info*,const char*);
+    const char *(*delete)(kvMap_info*,const char*);
+    const char *(*print)(kvMap_info*);
+    const char *(*extra)(kvMap_info*,const char*);
+    const char *(*get)(kvMap_info*,const char*);
+    bool        (*getbool)(kvMap_info*,const char*);
+};
+static const char *kvMap_info_init(kvMap_info*s){ s->data.init(&s->data); s->idx=-1; return vpkg_retvalu; }
+static const char *kvMap_info_append(kvMap_info*s,const char*k,const char*v){ s->data.change(&s->data,k,v); s->idx=s->data.idx; return vpkg_retvalu; }
+static const char *kvMap_info_insert(kvMap_info*s,int i,const char*k,const char*v){ s->data.insert(&s->data,i,k,v); s->idx=s->data.idx; return vpkg_retvalu; }
+static const char *kvMap_info_change(kvMap_info*s,const char*k,const char*v){ s->data.change(&s->data,k,v); s->idx=s->data.idx; return vpkg_retvalu; }
+static int kvMap_info_find(kvMap_info*s,const char*k){ int i=s->data.find(&s->data,k); s->idx=i; return i; }
+static const char *kvMap_info_delete(kvMap_info*s,const char*k){ s->data.delete(&s->data,k); s->idx=s->data.idx; return vpkg_retvalu; }
+static const char *kvMap_info_print(kvMap_info*s){
+    for(int i=0;i<s->data.n;i++)
+        log_info("vpkg_info[%d] %-12s -> %s",i,s->data.v[i].key,_func_aux.kv_first(&s->data,s->data.v[i].key));
+    return vpkg_retvalu;
+}
+static const char *kvMap_info_get(kvMap_info*s,const char*k){ return _func_aux.kv_first(&s->data,k); }
+static bool kvMap_info_getbool(kvMap_info*s,const char*k){ return !strcmp(s->get(s,k),"True"); }
+static void aux_split_lines(const char*text,list*lines){
+    const char*p=text;
+    while(*p){
+        const char*e=strchr(p,'\n'); size_t len=e?(size_t)(e-p):strlen(p);
+        if(len&&p[len-1]=='\r') len--;
+        char*raw=(char*)malloc(len+1); memcpy(raw,p,len); raw[len]=0;
+        char*probe=raw; while(*probe&&isspace((unsigned char)*probe)) probe++;
+        if(*probe!='#'){
+            char*st=_func_aux.strip(raw);
+            if(*st) lines->append(lines,raw);
+            free(st);
+        }
+        free(raw);
+        if(!e) break;
+        p=e+1;
+    }
+}
+static const char *kvMap_info_extra(kvMap_info*self,const char*text){
+    list lines=list_new(); aux_split_lines(text,&lines);
+    if(lines.n<2||strcmp(lines.v[0],"info->vpkg")||strcmp(lines.v[lines.n-1],"over->vpkg")){
+        lines.free(&lines); return vpkg_retvalu;
+    }
+    kv_map kv=kv_map_new();
+    for(int i=1;i<lines.n-1;i++){
+        const char*ln=lines.v[i];
+        const char*colon=strchr(ln,':');
+        if(!_func_aux.startswith(ln,"    ")||!colon){
+            log_erro("erro->func:<extra_config>...config file \"sftw\" syntax panic!!!");
+            for(int k=0;k<lines.n;k++) log_warn("%s",lines.v[k]);
+            kv.free(&kv); lines.free(&lines); return vpkg_retvalu;
+        }
+        size_t klen=(size_t)(colon-(ln+4));
+        char*kb=(char*)malloc(klen+1); memcpy(kb,ln+4,klen); kb[klen]=0;
+        char*k=_func_aux.strip(kb); free(kb);
+        char*v=_func_aux.strip(colon+1);
+        kv.change(&kv,k,v); free(k); free(v);
+    }
+    for(int i=0;i<vpkg_info_kwOrder.n;i++){
+        const char*key=vpkg_info_kwOrder.v[i];
+        if(kv.find(&kv,key)<0) continue;
+        self->append(self,key,_func_aux.kv_first(&kv,key));
+    }
+    kv.free(&kv); lines.free(&lines);
+    return vpkg_retvalu;
+}
+static kvMap_info kvMap_info_new(void){
+    kvMap_info m; m.data=kv_map_new(); m.idx=-1;
+    m.init=kvMap_info_init; m.append=kvMap_info_append; m.insert=kvMap_info_insert;
+    m.change=kvMap_info_change; m.find=kvMap_info_find; m.delete=kvMap_info_delete;
+    m.print=kvMap_info_print; m.extra=kvMap_info_extra; m.get=kvMap_info_get; m.getbool=kvMap_info_getbool;
+    return m;
+}
+
+/* =====================================================================
+ * 04.进阶数据结构: kvMap_tool
+ * ===================================================================== */
+typedef struct {
+    char *platform,*name,*version,*website,*local_path,*symbol_excu;
+    kv_map install, env_arg;
+    bool install_statu;
+} tool_node;
+struct kvMap_tool {
+    tool_node *v; int n, cap; int idx;
+    const char *(*init)(kvMap_tool*);
+    tool_node  *(*append)(kvMap_tool*,const char*);
+    const char *(*insert)(kvMap_tool*,int,const char*);
+    const char *(*change)(kvMap_tool*,const char*,const char*,const char*);
+    int         (*find)(kvMap_tool*,const char*);
+    const char *(*delete)(kvMap_tool*,const char*);
+    const char *(*print)(kvMap_tool*);
+    const char *(*extra)(kvMap_tool*,const char*);
+    tool_node  *(*at)(kvMap_tool*,const char*);
+    const char *(*free)(kvMap_tool*);
+};
+static const char *kvMap_tool_init(kvMap_tool*s){ s->v=NULL; s->n=s->cap=0; s->idx=-1; return vpkg_retvalu; }
+static int kvMap_tool_find(kvMap_tool*s,const char*name){
+    for(int i=0;i<s->n;i++) if(!strcmp(s->v[i].name,name)){ s->idx=i; return i; }
+    s->idx=-1; return -1;
+}
+static tool_node *kvMap_tool_at(kvMap_tool*s,const char*name){ int i=s->find(s,name); return i<0?NULL:&s->v[i]; }
+static tool_node *kvMap_tool_append(kvMap_tool*s,const char*name){
+    int i=s->find(s,name); if(i>=0){ s->idx=i; return &s->v[i]; }
+    if(s->n==s->cap){ s->cap=s->cap?s->cap*2:16; s->v=(tool_node*)realloc(s->v,(size_t)s->cap*sizeof(tool_node)); }
+    tool_node*t=&s->v[s->n]; memset(t,0,sizeof *t);
+    t->name=_func_aux.strdup(name); t->platform=_func_aux.strdup(""); t->version=_func_aux.strdup("");
+    t->website=_func_aux.strdup(""); t->local_path=_func_aux.strdup(""); t->symbol_excu=_func_aux.strdup("");
+    t->install=kv_map_new(); t->env_arg=kv_map_new(); t->install_statu=false;
+    s->idx=s->n; s->n++; return t;
+}
+static const char *kvMap_tool_insert(kvMap_tool*s,int idx,const char*name){
+    if(idx<0||idx>s->n) return vpkg_retvalu;
+    kvMap_tool_append(s,name);
+    for(int i=s->n-1;i>idx;i--){ tool_node t=s->v[i]; s->v[i]=s->v[i-1]; s->v[i-1]=t; }
+    s->idx=idx; return vpkg_retvalu;
+}
+static const char *kvMap_tool_change(kvMap_tool*s,const char*name,const char*key,const char*valu){
+    tool_node*t=kvMap_tool_append(s,name);
+    if(!strcmp(key,"platform"))         _func_aux.setstr(&t->platform,valu);
+    else if(!strcmp(key,"version"))     _func_aux.setstr(&t->version,valu);
+    else if(!strcmp(key,"website"))     _func_aux.setstr(&t->website,valu);
+    else if(!strcmp(key,"local_path"))  _func_aux.setstr(&t->local_path,valu);
+    else if(!strcmp(key,"symbol_excu")) _func_aux.setstr(&t->symbol_excu,valu);
+    return vpkg_retvalu;
+}
+static void tool_node_free(tool_node*t){
+    free(t->platform); free(t->name); free(t->version); free(t->website);
+    free(t->local_path); free(t->symbol_excu);
+    t->install.free(&t->install); t->env_arg.free(&t->env_arg);
+}
+static const char *kvMap_tool_delete(kvMap_tool*s,const char*name){
+    int i=s->find(s,name); if(i<0) return vpkg_retvalu;
+    tool_node_free(&s->v[i]);
+    for(int k=i;k<s->n-1;k++) s->v[k]=s->v[k+1];
+    s->n--; s->idx=s->n?s->n-1:-1; return vpkg_retvalu;
+}
+static const char *kvMap_tool_print(kvMap_tool*s){
+    for(int i=0;i<s->n;i++)
+        log_info("vpkg_tool[%d] %-15s -> %-5s -> %s",i,s->v[i].name,
+                 s->v[i].install_statu?"True":"False",s->v[i].website);
+    return vpkg_retvalu;
+}
+static const char *kvMap_tool_free(kvMap_tool*s){
+    for(int i=0;i<s->n;i++) tool_node_free(&s->v[i]);
+    free(s->v); s->v=NULL; s->n=s->cap=0; s->idx=-1; return vpkg_retvalu;
+}
+static const char *kvMap_tool_extra(kvMap_tool*self,const char*text){
+    list lines=list_new(); aux_split_lines(text,&lines);
+    const char*hk[6]={"platform","name","version","website","local_path","symbol_excu"};
+    if(lines.n<8||strcmp(lines.v[0],"info->tool")||strcmp(lines.v[lines.n-1],"over->tool")){
+        if(lines.n&&!strcmp(lines.v[0],"info->tool")){
+            log_erro("erro->func:<extra_config>...config file \"tool\" syntax panic!!!");
+            for(int i=0;i<lines.n;i++) log_warn("%s",lines.v[i]);
+        }
+        lines.free(&lines); return vpkg_retvalu;
+    }
+    char*kv[6]={0}; bool ok=true;
+    for(int j=0;j<6;j++){
+        strbuf pre; sb_init(&pre); sb_addf(&pre,"    %s:",hk[j]);
+        if(!_func_aux.startswith(lines.v[1+j],pre.s)){ ok=false; sb_free(&pre); break; }
+        kv[j]=_func_aux.strip(lines.v[1+j]+pre.n); sb_free(&pre);
+    }
+    if(!ok){
+        log_erro("erro->func:<extra_config>...config file \"tool\" syntax panic!!!");
+        for(int i=0;i<lines.n;i++) log_warn("%s",lines.v[i]);
+        for(int j=0;j<6;j++) free(kv[j]);
+        lines.free(&lines); return vpkg_retvalu;
+    }
+    if(strcmp(kv[0],vpkg_info.get(&vpkg_info,"platform"))){
+        log_warn("warn->%s...%s...not match system platform...%s!!!",kv[1],kv[0],vpkg_info.get(&vpkg_info,"platform"));
+        for(int j=0;j<6;j++) free(kv[j]);
+        lines.free(&lines); return vpkg_retvalu;
+    }
+    tool_node*t=self->append(self,kv[1]);
+    _func_aux.setstr(&t->platform,kv[0]); _func_aux.setstr(&t->version,kv[2]);
+    _func_aux.setstr(&t->website,kv[3]);  _func_aux.setstr(&t->local_path,kv[4]);
+    _func_aux.setstr(&t->symbol_excu,kv[5]);
+    t->install.free(&t->install); t->env_arg.free(&t->env_arg);
+    const char*state=NULL;
+    for(int i=7;i<lines.n-1;i++){
+        char*st=_func_aux.strip(lines.v[i]);
+        if(!strcmp(st,"init->install")){ state="install"; free(st); continue; }
+        if(!strcmp(st,"over->install")){ state=NULL;      free(st); continue; }
+        if(!strcmp(st,"init->env_arg")){ state="env_arg"; free(st); continue; }
+        if(!strcmp(st,"over->env_arg")){ state=NULL;      free(st); continue; }
+        char*eq=strchr(st,'=');
+        if(state&&*st&&eq){
+            *eq=0;
+            char*k=_func_aux.strip(st), *v=_func_aux.strip(eq+1);
+            kv_map*target=!strcmp(state,"install")?&t->install:&t->env_arg;
+            target->append(target,k,v);
             free(k); free(v);
         }
+        free(st);
     }
-    const char *platform = _getstr(common, "platform");
-    const char *tool_name = _getstr(common, "name");
-    if (strcmp(platform, _getstr(vpkg_info, "platform")) != 0) {
-        log_info(xfmt("info->“%s”...“%s”...not match system platform...“%s”!!!",
-                      tool_name, platform, _getstr(vpkg_info, "platform")));
-        kv_map_free(common); kv_map_free(install); kv_map_free(env_arg);
-        return 0;
-    }
-    kv_map *entry = kv_map_new();
-    _setstr(entry, "platform", platform);
-    _setstr(entry, "name", tool_name);
-    _setstr(entry, "version", _getstr(common, "version"));
-    _setstr(entry, "website", _getstr(common, "website"));
-    _setstr(entry, "local_path", _getstr(common, "local_path"));
-    _setstr(entry, "symbol_excu", _getstr(common, "symbol_excu"));
-    _setdict(entry, "install", install);
-    _setdict(entry, "env_arg", env_arg);
-    _setbool(entry, "install_statu", 0);
-    kv_map *tools = _getdict(vpkg_sftw, "tool");
-    kv_map_remove(tools, tool_name);
-    { value v; v.type = VAL_DICT; v.as.dict_val = entry; kv_map_add(tools, tool_name, &v); }
-    kv_map_free(common);
-    return 1;
+    for(int j=0;j<6;j++) free(kv[j]);
+    lines.free(&lines);
+    return vpkg_retvalu;
 }
-static int _parse_script_block(str_list *block) {
-    const char *pre[] = {"platform","name","version","website","local_path"};
-    if (str_list_size(block) < 7) { _syntax_panic(str_list_get(block, 0), block); return 0; }
-    kv_map *common = kv_map_new();
-    for (int i = 0; i < 5; i++) {
-        char *prefix = xfmt("    %s:", pre[i]);
-        const char *line = str_list_get(block, (size_t)i + 1);
-        if (!line || strncmp(line, prefix, strlen(prefix)) != 0) {
-            free(prefix); kv_map_free(common);
-            _syntax_panic(str_list_get(block, 0), block);
-            return 0;
+static kvMap_tool kvMap_tool_new(void){
+    kvMap_tool m; m.v=NULL; m.n=m.cap=0; m.idx=-1;
+    m.init=kvMap_tool_init; m.append=kvMap_tool_append; m.insert=kvMap_tool_insert;
+    m.change=kvMap_tool_change; m.find=kvMap_tool_find; m.delete=kvMap_tool_delete;
+    m.print=kvMap_tool_print; m.extra=kvMap_tool_extra; m.at=kvMap_tool_at; m.free=kvMap_tool_free;
+    return m;
+}
+
+/* =====================================================================
+ * 04.进阶数据结构: kvMap_script
+ * ===================================================================== */
+typedef struct {
+    char *platform,*name,*version,*website,*local_path,*content;
+    bool install_statu;
+} script_node;
+struct kvMap_script {
+    script_node *v; int n, cap; int idx;
+    const char *(*init)(kvMap_script*);
+    script_node*(*append)(kvMap_script*,const char*);
+    const char *(*insert)(kvMap_script*,int,const char*);
+    const char *(*change)(kvMap_script*,const char*,const char*,const char*);
+    int         (*find)(kvMap_script*,const char*);
+    const char *(*delete)(kvMap_script*,const char*);
+    const char *(*print)(kvMap_script*);
+    const char *(*extra)(kvMap_script*,const char*);
+    script_node*(*at)(kvMap_script*,const char*);
+    const char *(*write)(kvMap_script*,const char*);
+    const char *(*free)(kvMap_script*);
+};
+static const char *kvMap_script_init(kvMap_script*s){ s->v=NULL; s->n=s->cap=0; s->idx=-1; return vpkg_retvalu; }
+static int kvMap_script_find(kvMap_script*s,const char*name){
+    for(int i=0;i<s->n;i++) if(!strcmp(s->v[i].name,name)){ s->idx=i; return i; }
+    s->idx=-1; return -1;
+}
+static script_node *kvMap_script_at(kvMap_script*s,const char*name){ int i=s->find(s,name); return i<0?NULL:&s->v[i]; }
+static script_node *kvMap_script_append(kvMap_script*s,const char*name){
+    int i=s->find(s,name); if(i>=0){ s->idx=i; return &s->v[i]; }
+    if(s->n==s->cap){ s->cap=s->cap?s->cap*2:16; s->v=(script_node*)realloc(s->v,(size_t)s->cap*sizeof(script_node)); }
+    script_node*x=&s->v[s->n]; memset(x,0,sizeof *x);
+    x->name=_func_aux.strdup(name); x->platform=_func_aux.strdup(""); x->version=_func_aux.strdup("");
+    x->website=_func_aux.strdup(""); x->local_path=_func_aux.strdup(""); x->content=_func_aux.strdup("");
+    x->install_statu=false;
+    s->idx=s->n; s->n++; return x;
+}
+static const char *kvMap_script_insert(kvMap_script*s,int idx,const char*name){
+    if(idx<0||idx>s->n) return vpkg_retvalu;
+    kvMap_script_append(s,name);
+    for(int i=s->n-1;i>idx;i--){ script_node t=s->v[i]; s->v[i]=s->v[i-1]; s->v[i-1]=t; }
+    s->idx=idx; return vpkg_retvalu;
+}
+static const char *kvMap_script_change(kvMap_script*s,const char*name,const char*key,const char*valu){
+    script_node*x=kvMap_script_append(s,name);
+    if(!strcmp(key,"platform"))        _func_aux.setstr(&x->platform,valu);
+    else if(!strcmp(key,"version"))    _func_aux.setstr(&x->version,valu);
+    else if(!strcmp(key,"website"))    _func_aux.setstr(&x->website,valu);
+    else if(!strcmp(key,"local_path")) _func_aux.setstr(&x->local_path,valu);
+    else if(!strcmp(key,"content"))    _func_aux.setstr(&x->content,valu);
+    return vpkg_retvalu;
+}
+static void script_node_free(script_node*x){
+    free(x->platform); free(x->name); free(x->version); free(x->website);
+    free(x->local_path); free(x->content);
+}
+static const char *kvMap_script_delete(kvMap_script*s,const char*name){
+    int i=s->find(s,name); if(i<0) return vpkg_retvalu;
+    script_node_free(&s->v[i]);
+    for(int k=i;k<s->n-1;k++) s->v[k]=s->v[k+1];
+    s->n--; s->idx=s->n?s->n-1:-1; return vpkg_retvalu;
+}
+static const char *kvMap_script_print(kvMap_script*s){
+    for(int i=0;i<s->n;i++)
+        log_info("vpkg_script[%d] %-15s -> %-5s -> %s",i,s->v[i].name,
+                 s->v[i].install_statu?"True":"False",s->v[i].website);
+    return vpkg_retvalu;
+}
+static const char *kvMap_script_free(kvMap_script*s){
+    for(int i=0;i<s->n;i++) script_node_free(&s->v[i]);
+    free(s->v); s->v=NULL; s->n=s->cap=0; s->idx=-1; return vpkg_retvalu;
+}
+static const char *kvMap_script_write(kvMap_script*s,const char*name){
+    script_node*x=s->at(s,name);
+    if(!x){ log_erro("erro->not exist script config...>%s<",name); return vpkg_retvalu; }
+    if(_func_aux.write(x->local_path,x->content)){
+        x->install_statu=_func_aux.exists(x->local_path);
+        log_info("info->install script...>%s<",x->local_path);
+    } else x->install_statu=false;
+    return vpkg_retvalu;
+}
+static const char *kvMap_script_extra(kvMap_script*self,const char*text){
+    list lines=list_new(); aux_split_lines(text,&lines);
+    const char*hk[5]={"platform","name","version","website","local_path"};
+    if(lines.n<7||strcmp(lines.v[0],"info->script")||strcmp(lines.v[lines.n-1],"over->script")){
+        if(lines.n&&!strcmp(lines.v[0],"info->script")){
+            log_erro("erro->func:<extra_config>...config file \"script\" syntax panic!!!");
+            for(int i=0;i<lines.n;i++) log_warn("%s",lines.v[i]);
         }
-        char *trimmed = _extract_value(line, prefix);
-        _setstr(common, pre[i], trimmed);
-        free(trimmed); free(prefix);
+        lines.free(&lines); return vpkg_retvalu;
     }
-    str_list *content_lines = str_list_new();
-    int in_content = 0;
-    for (size_t i = 6; i < str_list_size(block); i++) {
-        const char *line = str_list_get(block, i);
-        const char *s = line; while (*s && isspace((unsigned char)*s)) s++;
-        size_t elen = strlen(s);
-        while (elen && isspace((unsigned char)s[elen-1])) elen--;
-        if (elen == 13 && !strncmp(s, "init->content", 13)) { in_content = 1; continue; }
-        if (elen == 13 && !strncmp(s, "over->content", 13)) { in_content = 0; continue; }
-        if (in_content) {
-            size_t L = strlen(line);
-            str_list_add(content_lines, L >= 8 ? line + 8 : line, NULL);
+    char*kv[5]={0}; bool ok=true;
+    for(int j=0;j<5;j++){
+        strbuf pre; sb_init(&pre); sb_addf(&pre,"    %s:",hk[j]);
+        if(!_func_aux.startswith(lines.v[1+j],pre.s)){ ok=false; sb_free(&pre); break; }
+        kv[j]=_func_aux.strip(lines.v[1+j]+pre.n); sb_free(&pre);
+    }
+    if(!ok){
+        log_erro("erro->func:<extra_config>...config file \"script\" syntax panic!!!");
+        for(int i=0;i<lines.n;i++) log_warn("%s",lines.v[i]);
+        for(int j=0;j<5;j++) free(kv[j]);
+        lines.free(&lines); return vpkg_retvalu;
+    }
+    if(strcmp(kv[0],vpkg_info.get(&vpkg_info,"platform"))){
+        log_warn("warn->%s...%s...not match system platform...%s!!!",kv[1],kv[0],vpkg_info.get(&vpkg_info,"platform"));
+        for(int j=0;j<5;j++) free(kv[j]);
+        lines.free(&lines); return vpkg_retvalu;
+    }
+    strbuf content; sb_init(&content);
+    bool in_content=false;
+    for(int i=6;i<lines.n-1;i++){
+        char*st=_func_aux.strip(lines.v[i]);
+        if(!strcmp(st,"init->content")){ in_content=true;  free(st); continue; }
+        if(!strcmp(st,"over->content")){ in_content=false; free(st); continue; }
+        free(st);
+        if(in_content){
+            const char*ln=lines.v[i];
+            const char*body=strlen(ln)>=8?ln+8:ln;
+            if(*body){ sb_add(&content,body); sb_add(&content,"\n"); }
         }
     }
-    const char *platform = _getstr(common, "platform");
-    const char *script_name = _getstr(common, "name");
-    if (strcmp(platform, _getstr(vpkg_info, "platform")) != 0) {
-        log_info(xfmt("info->“%s”...“%s”...not match system platform...“%s”!!!",
-                      script_name, platform, _getstr(vpkg_info, "platform")));
-        kv_map_free(common); str_list_free(content_lines);
-        return 0;
-    }
-    size_t total = 1;
-    for (str_node *n = content_lines->head; n; n = n->next) total += strlen(n->value) + 1;
-    char *content = (char *)calloc(1, total);
-    for (str_node *n = content_lines->head; n; n = n->next) {
-        if (!n->value[0]) continue;
-        strcat(content, n->value); strcat(content, "\n");
-    }
-    kv_map *entry = kv_map_new();
-    _setstr(entry, "platform", platform);
-    _setstr(entry, "name", script_name);
-    _setstr(entry, "version", _getstr(common, "version"));
-    _setstr(entry, "website", _getstr(common, "website"));
-    _setstr(entry, "local_path", _getstr(common, "local_path"));
-    _setstr(entry, "content", content);
-    _setbool(entry, "install_statu", 0);
-    kv_map *scripts = _getdict(vpkg_sftw, "script");
-    kv_map_remove(scripts, script_name);
-    { value v; v.type = VAL_DICT; v.as.dict_val = entry; kv_map_add(scripts, script_name, &v); }
-    free(content); kv_map_free(common); str_list_free(content_lines);
-    return 1;
+    script_node*x=self->append(self,kv[1]);
+    _func_aux.setstr(&x->platform,kv[0]); _func_aux.setstr(&x->version,kv[2]);
+    _func_aux.setstr(&x->website,kv[3]);  _func_aux.setstr(&x->local_path,kv[4]);
+    _func_aux.setstr(&x->content,content.s);
+    sb_free(&content);
+    for(int j=0;j<5;j++) free(kv[j]);
+    lines.free(&lines);
+    return vpkg_retvalu;
 }
-static void _item_match(const char *config_text) {
-    if (!config_text) return;
-    char *raw = xstrdup(config_text);
-    char *p = raw;
-    while (*p) {
-        char *eol = p;
-        while (*eol && *eol != '\n' && *eol != '\r') eol++;
-        for (char *q = p; q < eol; q++) if (*q == '#') { *q = 0; eol = q; break; }
-        p = eol;
-        while (*p == '\n' || *p == '\r') p++;
-    }
-    str_list *lines = str_list_new();
-    char *line = raw;
-    while (*line) {
-        char *eol = strchr(line, '\n');
-        if (eol) *eol = 0;
-        size_t L = strlen(line);
-        if (L && line[L-1] == '\r') line[L-1] = 0;
-        int blank = 1;
-        for (char *q = line; *q; q++) if (!isspace((unsigned char)*q)) { blank = 0; break; }
-        if (!blank) str_list_add(lines, line, NULL);
-        if (!eol) break;
-        line = eol + 1;
-    }
-    free(raw);
-    int *split_idx = (int *)malloc(sizeof(int) * (str_list_size(lines) + 1));
-    int cnt = 0;
-    for (size_t i = 0; i < str_list_size(lines); i++)
-        if (str_list_find(vpkg_config_symbol, str_list_get(lines, i))) split_idx[cnt++] = (int)i;
-    split_idx[cnt++] = (int)str_list_size(lines);
-    for (int b = 0; b < cnt - 1; b++) {
-        size_t s = (size_t)split_idx[b], e = (size_t)split_idx[b+1];
-        if (s >= e) continue;
-        const char *head = str_list_get(lines, s);
-        str_list *block = str_list_new();
-        for (size_t i = s; i < e; i++) str_list_add(block, str_list_get(lines, i), NULL);
-        if (!strcmp(head, "info->sftw") || !strcmp(head, "info=>sftw")) _parse_sftw_block(block);
-        else if (!strcmp(head, "info->tool") || !strcmp(head, "info=>tool")) _parse_tool_block(block);
-        else if (!strcmp(head, "info->script") || !strcmp(head, "info=>script")) _parse_script_block(block);
-        str_list_free(block);
-    }
-    free(split_idx); str_list_free(lines);
+static kvMap_script kvMap_script_new(void){
+    kvMap_script m; m.v=NULL; m.n=m.cap=0; m.idx=-1;
+    m.init=kvMap_script_init; m.append=kvMap_script_append; m.insert=kvMap_script_insert;
+    m.change=kvMap_script_change; m.find=kvMap_script_find; m.delete=kvMap_script_delete;
+    m.print=kvMap_script_print; m.extra=kvMap_script_extra; m.at=kvMap_script_at;
+    m.write=kvMap_script_write; m.free=kvMap_script_free;
+    return m;
 }
-static void _item_extra(void) {
-    for (kv_node *n = vpkg_root_tree->head; n; n = n->next) {
-        char *a = str_replace_all(n->val.as.str, "{vpkg_root}", vpkg_root);
-        char *b = str_replace_all(a, "{platform}", _getstr(vpkg_info, "platform"));
-        free(a);
-        _clean_val(&n->val); n->val.type = VAL_STR; n->val.as.str = b;
-        if (!path_exists(b)) { mkdir_single(b); log_warn(xfmt("info->creat dir...>%s<", b)); }
+
+/* =====================================================================
+ * 05.软件全局变量
+ * ===================================================================== */
+const char *vpkg_retvalu = "ugv_retvalu";
+char *vpkg_root=NULL, *vpkg_root_system=NULL, *vpkg_root_tool=NULL,
+     *vpkg_root_script=NULL, *vpkg_root_cache=NULL, *vpkg_root_extra=NULL,
+     *vpkg_conf_path=NULL;
+list vpkg_conf_symbol;
+kvMap_info   vpkg_info;
+kvMap_tool   vpkg_tool;
+kvMap_script vpkg_script;
+list vpkg_info_kwOrder, vpkg_tool_kwOrder, vpkg_script_kwOrder;
+kv_map vpkg_infoFmt, vpkg_toolFmt, vpkg_scriptFmt;
+list vpkg_cmd, vpkg_tool_basic;
+kv_map vpkg_zip_ext, vpkg_download_proxy;
+char *vpkg_conf = NULL;
+
+/* =====================================================================
+ * 06.软件内置默认配置(行表 + 运行时拼接, 完整 39 工具 + 3 脚本)
+ * ===================================================================== */
+static const char *vpkg_conf_lines[] = {
+    "# lastEdit=>2026.11.25-21:23",
+    "# lastEdit=>2026.11.16-20:54",
+    "# lastEdit=>2026.11.12-20:05",
+    "# creat:2026.02.01",
+    "# vpkg基本配置",
+    "info->vpkg",
+    "    platform: x64-win",
+    "    name: vpkg",
+    "    version: v.xxx",
+    "    website: https://github.com/vgtxc/vpkg",
+    "    autor: vgtxc",
+    "    publish: None",
+    "    description: A lightWight sftw manager!!!",
+    "    switch_proxy: False",
+    "    switch_downTool: wget",
+    "over->vpkg",
+    "# 基础软件: a7z",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: a7z",
+    "    version: v26.04",
+    "    website: https://www.7-zip.org/",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/7za.exe",
+    "    init->install",
+    "        <local_path>=https://github.com/ip7z/7zip/releases/download/26.04/7z2604-extra.7z",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>",
+    "    over->env_arg",
+    "over->tool",
+    "# 基础软件: aria2",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: aria2",
+    "    version: v1.37.0",
+    "    website: https://github.com/aria2/aria2",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/aria2c.exe",
+    "    init->install",
+    "        <local_path>=https://github.com/aria2/aria2/releases/latest/download/aria2-1.37.0-win-64bit-build1.zip",
+    "    over->install",
+    "    init->env_arg",
+    "        aria2_home=<local_path>",
+    "        path=<local_path>",
+    "    over->env_arg",
+    "over->tool",
+    "# 下载软件: wget",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: wget",
+    "    version: v1.25.0",
+    "    website: https://eternallybored.org/misc/wget/",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/wget.exe",
+    "    init->install",
+    "        <local_path>=https://eternallybored.org/misc/wget/releases/wget-1.25.0-win64.zip",
+    "    over->install",
+    "    init->env_arg",
+    "        wget_home=<local_path>",
+    "        path=<local_path>",
+    "    over->env_arg",
+    "over->tool",
+    "# 截图软件: fastCapture",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: fastCapture",
+    "    version: v11.3",
+    "    website: https://www.faststone.org/",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/FSCapture.exe",
+    "    init->install",
+    "        <local_path>=https://www.faststonesoft.net/DN/FSCapture113.zip",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>",
+    "    over->env_arg",
+    "over->tool",
+    "# 文本软件: sublime",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: sublime",
+    "    version: v4215",
+    "    website: https://www.sublimetext.com/",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/sublime.exe",
+    "    init->install",
+    "        <local_path>=https://www.sublimetext.com/download_thanks?target=win-x64-portable#direct-downloads",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 图像高分辨修复",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: ncnn_vulkan",
+    "    version: v20250915",
+    "    website: https://github.com/BtbN/FFmpeg-Builds",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/waifu2x-ncnn-vulkan.exe",
+    "    init->install",
+    "        <local_path>=https://github.com/nihui/waifu2x-ncnn-vulkan/releases/download/20250915/waifu2x-ncnn-vulkan-20250915-windows.zip",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 音频处理",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: ffmpeg",
+    "    version: v.last",
+    "    website: https://github.com/BtbN/FFmpeg-Builds",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/bin/ffmpeg.exe",
+    "    init->install",
+    "        <local_path>=https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>/bin",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 代码管理",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: git",
+    "    version: v2.55.0",
+    "    website: https://git-scm.com/",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/bin/git.exe",
+    "    init->install",
+    "        <local_path>=https://github.com/git-for-windows/git/releases/download/v2.55.0.windows.5/PortableGit-2.55.0.5-64-bit.7z.exe",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>",
+    "        path=<local_path>/bin",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 包管理",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: pixi",
+    "    version: v.last",
+    "    website: https://github.com/prefix-dev/pixi",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/pixi.exe",
+    "    init->install",
+    "        <local_path>=https://github.com/prefix-dev/pixi/releases/latest/download/pixi-x86_64-pc-windows-msvc.zip",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 编译",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: cmake",
+    "    version: v4.5.0-rc1",
+    "    website: https://github.com/Kitware/CMake",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/bin/cmake.exe",
+    "    init->install",
+    "        <local_path>=https://github.com/Kitware/CMake/releases/download/v4.5.0-rc1/cmake-4.5.0-rc1-windows-x86_64.zip",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>/bin",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 编译",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: xmake",
+    "    version: v3.1.1",
+    "    website: https://github.com/xmake-io/xmake",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/xmake.exe",
+    "    init->install",
+    "        <local_path>=https://github.com/xmake-io/xmake/releases/download/v3.1.1/xmake-v3.1.1.win64.zip",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 包管理",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: vcpkg",
+    "    version: v20261016",
+    "    website: https://github.com/microsoft/vcpkg",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/vcpkg.exe",
+    "    init->install",
+    "        <local_path>=https://github.com/microsoft/vcpkg/archive/refs/tags/2026.10.16.zip",
+    "        <local_path>=https://github.com/microsoft/vcpkg-tool/releases/download/2026-09-26/vcpkg.exe",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>",
+    "        vcpkg_root=<local_path>",
+    "        vcpkg_default_triplet=x64-mingw-static",
+    "        vcpkg_default_host_triplet=x64-mingw-static",
+    "        X_VCPKG_ASSET_SOURCES=x-azurl,https://mirrors.tuna.tsinghua.edu.cn/vcpkg/assets/",
+    "        VCPKG_BINARY_SOURCES=clear;x-https,https://mirrors.tuna.tsinghua.edu.cn/vcpkg-ce/cache/,readwrite",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 编译器, nodejs",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: nodejs",
+    "    version: v26.8.2",
+    "    website: https://nodejs.org",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/node.exe",
+    "    init->install",
+    "        <local_path>=https://nodejs.org/dist/v26.8.2/node-v26.8.2-win-x64.zip",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>",
+    "        path=<local_path>/node_modules",
+    "        path=<local_path>/node_pkg",
+    "        npm_config_prefix=<local_path>/npm_pkg",
+    "        npm_config_cache=<local_path>/npm_cache",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 编译器, python",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: python",
+    "    version: v3.15.2",
+    "    website: https://www.python.org",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/python.exe",
+    "    init->install",
+    "        <local_path>=https://www.python.org/ftp/python/3.15.2/python-3.15.2-embed-amd64.zip",
+    "        <local_path>=https://bootstrap.pypa.io/get-pip.py",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>",
+    "        path=<local_path>/Scripts",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 编译器, rust",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: rust",
+    "    version: v1.98.1",
+    "    website: https://rust-lang.org/",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/rustup-init.exe",
+    "    init->install",
+    "        <local_path>=https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe",
+    "    over->install",
+    "    init->env_arg",
+    "        rustup_home=<local_path>/rustup_home",
+    "        cargo_home=<local_path>/cargo_home",
+    "        path=<local_path>",
+    "        path=<local_path>/cargo_home/bin",
+    "        path=<local_path>/rustup_home",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 编译器, java",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: java",
+    "    version: v27",
+    "    website: https://www.java.com",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/bin/java.exe",
+    "    init->install",
+    "        <local_path>=https://download.oracle.com/java/27/latest/jdk-27_windows-x64_bin.zip",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>/bin",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 编译器, golang",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: golang",
+    "    version: v1.27.3",
+    "    website: https://golang.google.cn/",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/bin/go.exe",
+    "    init->install",
+    "        <local_path>=https://go.dev/dl/go1.27.3.windows-amd64.zip",
+    "    over->install",
+    "    init->env_arg",
+    "        go_root=<local_path>",
+    "        path=<local_path>",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 编译器, zig",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: zig",
+    "    version: v0.17.1",
+    "    website: https://ziglang.org/",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/zig.exe",
+    "    init->install",
+    "        <local_path>=https://ziglang.com.cn/download/0.17.1/zig-x86_64-windows-0.17.1.zip",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 编译器, vlang",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: vlang",
+    "    version: v0.5",
+    "    website: https://vlang.io/",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/v.exe",
+    "    init->install",
+    "        <local_path>=https://github.com/vlang/v/releases/latest/download/v_windows.zip",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 编译器, lua",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: lua",
+    "    version: v5.5.0",
+    "    website: https://www.lua.org/",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/lua55.exe",
+    "    init->install",
+    "        <local_path>=https://xget.xi-xu.me/sf/projects/luabinaries/files/5.5.0/Tools%20Executables/lua-5.5.0_Win64_bin.zip",
+    "        <local_path>=https://xget.xi-xu.me/sf/projects/luabinaries/files/5.5.0/Windows%20Libraries/Static/lua-5.5.0_Win64_mingw6_lib.zip",
+    "        <local_path>=https://luarocks.github.io/luarocks/releases/luarocks-3.13.0-windows-64.zip",
+    "    over->install",
+    "    init->env_arg",
+    "        luarocks_config=<local_path>/config.lua",
+    "        path=<local_path>",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 编译器, lua_onePro",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: lua_onePro",
+    "    version: v5.5.1.0",
+    "    website: https://github.com/OneLuaPro/OneLuaPro",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/bin/lua.exe",
+    "    init->install",
+    "        <local_path>=https://github.com/OneLuaPro/OneLuaPro/releases/download/v5.5.1.0/OneLuaPro-5.5.1.0-x64.zip",
+    "        <local_path>/src_code=https://github.com/OneLuaPro/OneLuaPro/archive/refs/tags/v5.5.1.0.zip",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>/bin",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 编译器, mingw_w64",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: mingw_w64",
+    "    version: v16.2.0",
+    "    website: https://github.com/niXman/mingw-builds-binaries",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/bin/gcc.exe",
+    "    init->install",
+    "        <local_path>=https://github.com/niXman/mingw-builds-binaries/releases/download/16.2.0-rt_v14-rev1/x86_64-16.2.0-release-posix-seh-ucrt-rt_v14-rev1.7z",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>/bin",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 编译器, msvc_kit",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: msvc_kit",
+    "    version: v.last",
+    "    website: https://github.com/loonghao/msvc-kit",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/msvc-kit-x86_64-windows.exe",
+    "    init->install",
+    "        <local_path>=https://github.com/loonghao/msvc-kit/releases/latest/download/msvc-kit-x86_64-windows.exe",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 编译器, msvc_delphier",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: msvc_delphier",
+    "    version: v.last",
+    "    website: https://github.com/Delphier/MSVC",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/setup_x64.bat",
+    "    init->install",
+    "        <local_path>=https://github.com/Delphier/MSVC/releases/download/v14.51.36231/MSVC-14.51.36231.7z",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 编译器, msvc_chnlm",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: msvc_chnlm",
+    "    version: v14.51.36260",
+    "    website: https://github.com/Delphier/MSVC",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/setup_x64.bat",
+    "    init->install",
+    "        <local_path>=https://github.com/CHNLM/PortableMSVC-GUI/releases/download/msvc-14.51.36260/PortableMSVC-14.51.36231.7z",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 编译器, w64devkit",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: w64devkit",
+    "    version: v2.11.0",
+    "    website: https://github.com/skeeto/w64devkit",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/bin/gcc.exe",
+    "    init->install",
+    "        <local_path>=https://github.com/skeeto/w64devkit/releases/download/v2.11.0/w64devkit-x64-2.11.0.7z.exe",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>/bin",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 编译器, mingw-lite",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: mingw-lite",
+    "    version: v2.11.0",
+    "    website: https://github.com/redpanda-cpp/mingw-lite",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/bin/gcc.exe",
+    "    init->install",
+    "        <local_path>=https://github.com/redpanda-cpp/mingw-lite/releases/download/next-17-20261101-r0/mingw64-ucrt-next-17-20261101-r0.7z",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>/bin",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 编译器, llvm_mingw",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: llvm_mingw",
+    "    version: v20260908",
+    "    website: https://github.com/mstorsjo/llvm-mingw",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/bin/gcc.exe",
+    "    init->install",
+    "        <local_path>=https://github.com/mstorsjo/llvm-mingw/releases/download/20260908/llvm-mingw-20260908-ucrt-x86_64.zip",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>/bin",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 编译器, llvm_msvc",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: llvm_msvc",
+    "    version: v777.3.1",
+    "    website: https://github.com/aftermathlabs/llvm-msvc",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/bin/clang-cl.exe",
+    "    init->install",
+    "        <local_path>=https://github.com/aftermathlabs/llvm-msvc/releases/download/llvm-msvc-v777.3.1/windows-wrapper-llvm-msvc-PDB.zip.001",
+    "        <local_path>=https://github.com/aftermathlabs/llvm-msvc/releases/download/llvm-msvc-v777.3.1/windows-wrapper-llvm-msvc-PDB.zip.002",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>/bin",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 编译器, llvm_winlibs",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: llvm_winlibs",
+    "    version: v16.2.0",
+    "    website: https://github.com/brechtsanders/winlibs_mingw",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/bin/gcc.exe",
+    "    init->install",
+    "        <local_path>=https://github.com/brechtsanders/winlibs_mingw/releases/download/16.2.0posix-23.1.3-14.0.0-ucrt-r3/winlibs-x86_64-posix-seh-gcc-16.2.0-llvm-23.1.3-mingw-w64ucrt-14.0.0-r3.7z",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>/bin",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 编译器, mingw_winlibs",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: mingw_winlibs",
+    "    version: v16.2.0",
+    "    website: https://github.com/brechtsanders/winlibs_mingw",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/bin/gcc.exe",
+    "    init->install",
+    "        <local_path>=https://github.com/brechtsanders/winlibs_mingw/releases/download/16.2.0posix-23.1.3-14.0.0-ucrt-r3/winlibs-x86_64-posix-seh-gcc-16.2.0-mingw-w64ucrt-14.0.0-r3.7z",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>/bin",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 编译器, llvm_qt",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: llvm_qt",
+    "    version: v6.11.2",
+    "    website: https://github.com/yuanpeirong/buildQt",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/bin/qmake.exe",
+    "    init->install",
+    "        <local_path>=https://github.com/yuanpeirong/buildQt/releases/download/Qt6.11.2_rev0/Qt_6.11.2-static-Release_llvm-mingw22.1.8_64_UCRT.7z",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>/bin",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 编译器, mingw_qt",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: mingw_qt",
+    "    version: v6.11.2",
+    "    website: https://github.com/yuanpeirong/buildQt",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/bin/qmake.exe",
+    "    init->install",
+    "        <local_path>=https://github.com/yuanpeirong/buildQt/releases/download/Qt6.11.2_rev0/Qt_6.11.2-static-Release_mingw1620_64_UCRT.7z",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>/bin",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 编译器, msvc_qt",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: msvc_qt",
+    "    version: v6.11.2",
+    "    website: https://github.com/yuanpeirong/buildQt",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/bin/qmake.exe",
+    "    init->install",
+    "        <local_path>=https://github.com/yuanpeirong/buildQt/releases/download/Qt6.11.2_rev0/Qt_6.11.2-static-Release_msvc2026_64.7z",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>/bin",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 下载软件, motrix",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: motrix",
+    "    version: v2.2.1",
+    "    website: https://motrix.app/zh/",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/Motrix.exe",
+    "    init->install",
+    "        <local_path>=https://dl.motrix.app/releases/Motrix-2.2.1-win.zip",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 代理工具, Hiddify",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: Hiddify",
+    "    version: v.last",
+    "    website: https://github.com/hiddify/hiddify-app",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/Hiddify.exe",
+    "    init->install",
+    "        <local_path>=https://github.com/hiddify/hiddify-app/releases/lastest/download/Hiddify-Windows-Portable-x64.zip",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 代理工具, FlClash",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: FlClash",
+    "    version: v0.9.2",
+    "    website: https://github.com/chen08209/FlClash",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/FlClash.exe",
+    "    init->install",
+    "        <local_path>=https://github.com/chen08209/FlClash/releases/download/v0.9.2/FlClash-0.9.2-windows-amd64.zip",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 代理工具, v2rayN",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: v2rayN",
+    "    version: v7.25.6",
+    "    website: https://github.com/2dust/v2rayN",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/v2rayN.exe",
+    "    init->install",
+    "        <local_path>=https://github.com/2dust/v2rayN/releases/download/7.25.6/v2rayN-windows-64.zip",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>",
+    "    over->env_arg",
+    "over->tool",
+    "# 工具软件: 反编译工具, cheat_engine",
+    "info->tool",
+    "    platform: x64-win",
+    "    name: cheat_engine",
+    "    version: v7.7.0",
+    "    website: https://www.cheatengine.org",
+    "    local_path: {vpkg_tool}/<name>/<version>",
+    "    symbol_excu: <local_path>/cheatEngine.exe",
+    "    init->install",
+    "        <local_path>=void",
+    "    over->install",
+    "    init->env_arg",
+    "        path=<local_path>",
+    "    over->env_arg",
+    "over->tool",
+    "# 脚本: 取消shell代理",
+    "info->script",
+    "    platform: x64-win",
+    "    name: unproxy",
+    "    version: 1.0",
+    "    website: void",
+    "    local_path: {vpkg_script}/unproxy.bat",
+    "    init->content",
+    "        @echo off",
+    "        set http_proxy=",
+    "        set https_proxy=",
+    "        echo info->remove the proxy",
+    "    over->content",
+    "over->script",
+    "# 脚本: 设置代理",
+    "info->script",
+    "    platform: x64-win",
+    "    name: proxy_clash",
+    "    version: v1.0",
+    "    website: void",
+    "    local_path: {vpkg_script}/proxy_clash.bat",
+    "    init->content",
+    "        @echo off",
+    "        set http_proxy=127.0.0.1:7890",
+    "        set https_proxy=127.0.0.1:7890",
+    "        echo info->set the proxy to http://127.0.0.1:7890",
+    "    over->content",
+    "over->script",
+    "# 脚本: 设置代理",
+    "info->script",
+    "    platform: x64-win",
+    "    name: proxy_v2ray",
+    "    version: v1.0",
+    "    website: void",
+    "    local_path: {vpkg_script}/proxy_v2ray.bat",
+    "    init->content",
+    "        @echo off",
+    "        set http_proxy=127.0.0.1:7880",
+    "        set https_proxy=127.0.0.1:7880",
+    "        echo info->set the proxy to http://127.0.0.1:7880",
+    "    over->content",
+    "over->script",
+};
+static char *vpkg_conf_default = NULL;
+static void vpkg_conf_default_build(void){
+    strbuf t; sb_init(&t);
+    for(size_t i=0;i<sizeof vpkg_conf_lines/sizeof vpkg_conf_lines[0];i++){
+        sb_add(&t,vpkg_conf_lines[i]); sb_add(&t,"\n");
     }
-    kv_map *tools = _getdict(vpkg_sftw, "tool");
-    for (kv_node *n = tools->head; n; n = n->next) {
-        kv_map *t = n->val.as.dict_val;
-        const char *platform = _getstr(t, "platform");
-        const char *name = _getstr(t, "name");
-        const char *version = _getstr(t, "version");
-        const char *old_lp = _getstr(t, "local_path");
-        char *new_lp = _resolve_placeholders(old_lp, platform, name, version, old_lp);
-        char *new_sym = _resolve_placeholders(_getstr(t, "symbol_excu"), platform, name, version, new_lp);
-        kv_map *inst_old = _getdict(t, "install");
-        kv_map *env_old = _getdict(t, "env_arg");
-        kv_map *inst_new = kv_map_new();
-        kv_map *env_new = kv_map_new();
-        if (inst_old) for (kv_node *m = inst_old->head; m; m = m->next) {
-            char *nk = _resolve_placeholders(m->key, platform, name, version, new_lp);
-            str_list *lst = str_list_new();
-            str_list *old = m->val.as.list_val;
-            for (str_node *v = old ? old->head : NULL; v; v = v->next) {
-                char *nv = _resolve_placeholders(v->value, platform, name, version, new_lp);
-                str_list_add(lst, nv, NULL); free(nv);
+    free(vpkg_conf_default); vpkg_conf_default=sb_take(&t);
+}
+
+/* =====================================================================
+ * 00.初始化: init_program
+ * ===================================================================== */
+static const char *init_program(void){
+    char exe[8192]; exe[0]=0;
+    if(vpkg_os_win){
+        if(_pgmptr){ strncpy(exe,_pgmptr,sizeof exe-1); exe[sizeof exe-1]=0; }
+    } else {
+        ssize_t n=readlink("/proc/self/exe",exe,sizeof exe-1);
+        if(n<0) n=0;
+        exe[n]=0;
+    }
+    _func_aux.slash(exe);
+    free(vpkg_root); vpkg_root=_func_aux.dirname(exe);
+    free(vpkg_conf_path); vpkg_conf_path=_func_aux.join(vpkg_root,"vpkg_config.txt");
+
+    vpkg_conf_symbol=list_new();
+    vpkg_conf_symbol.append(&vpkg_conf_symbol,"info->vpkg");
+    vpkg_conf_symbol.append(&vpkg_conf_symbol,"info->tool");
+    vpkg_conf_symbol.append(&vpkg_conf_symbol,"info->script");
+
+    _func_aux.setstr(&vpkg_root_system,"{vpkg_root}/{platform}");
+    _func_aux.setstr(&vpkg_root_tool,"{vpkg_root_system}/tool");
+    _func_aux.setstr(&vpkg_root_script,"{vpkg_root_system}/script");
+    _func_aux.setstr(&vpkg_root_cache,"{vpkg_root_system}/cache");
+    _func_aux.setstr(&vpkg_root_extra,"{vpkg_root_system}/cache/extra_dir");
+
+    vpkg_info_kwOrder=list_new();
+    const char*ik[]={"platform","name","version","website","autor","publish",
+                     "description","switch_proxy","switch_downTool"};
+    const char*iv[]={"x64-win","vpkg","v20261112","https://github.com/vgtxc/vpkg","vgtxc",
+                     "20261112","A lightWight portable software package manager!!!","False","wget"};
+    for(int i=0;i<9;i++) vpkg_info_kwOrder.append(&vpkg_info_kwOrder,ik[i]);
+    vpkg_infoFmt=kv_map_new();
+    for(int i=0;i<9;i++) vpkg_infoFmt.append(&vpkg_infoFmt,ik[i],iv[i]);
+    vpkg_info=kvMap_info_new();
+    for(int i=0;i<9;i++) vpkg_info.append(&vpkg_info,ik[i],iv[i]);
+
+    vpkg_tool_kwOrder=list_new();
+    const char*tk[]={"platform","name","version","website","local_path","symbol_excu",
+                     "install","env_arg","install_statu"};
+    for(int i=0;i<9;i++) vpkg_tool_kwOrder.append(&vpkg_tool_kwOrder,tk[i]);
+    vpkg_toolFmt=kv_map_new();
+    for(int i=0;i<9;i++) vpkg_toolFmt.append(&vpkg_toolFmt,tk[i],"");
+    vpkg_tool=kvMap_tool_new();
+
+    vpkg_script_kwOrder=list_new();
+    const char*sk[]={"platform","name","version","website","local_path","content","install_statu"};
+    for(int i=0;i<7;i++) vpkg_script_kwOrder.append(&vpkg_script_kwOrder,sk[i]);
+    vpkg_scriptFmt=kv_map_new();
+    for(int i=0;i<7;i++) vpkg_scriptFmt.append(&vpkg_scriptFmt,sk[i],"");
+    vpkg_script=kvMap_script_new();
+
+    vpkg_tool_basic=list_new();
+    vpkg_tool_basic.append(&vpkg_tool_basic,"a7z");
+    vpkg_tool_basic.append(&vpkg_tool_basic,"aria2");
+    vpkg_cmd=list_new();
+    const char*cmds[]={"help","list","install","remove","shell","excu","gen_conf",
+                       "clean_cache","clean_script","clean"};
+    for(int i=0;i<10;i++) vpkg_cmd.append(&vpkg_cmd,cmds[i]);
+
+    vpkg_zip_ext=kv_map_new();
+    const char*single[]={".7z",".zip",".rar",".7z.exe"};
+    for(int i=0;i<4;i++) vpkg_zip_ext.append(&vpkg_zip_ext,"single_file",single[i]);
+    char buf[64];
+    for(int i=1;i<=6;i++){ snprintf(buf,sizeof buf,".7z.%03d",i);      vpkg_zip_ext.append(&vpkg_zip_ext,"multi_7z",buf); }
+    for(int i=1;i<=6;i++){ snprintf(buf,sizeof buf,".zip.%03d",i);     vpkg_zip_ext.append(&vpkg_zip_ext,"multi_zip",buf); }
+    for(int i=1;i<=6;i++){ snprintf(buf,sizeof buf,".part%03d.rar",i); vpkg_zip_ext.append(&vpkg_zip_ext,"multi_rar",buf); }
+    const char*defext[]={".7z",".zip",".rar",".7z.exe",".7z.001",".zip.001",".part001.rar"};
+    for(int i=0;i<7;i++) vpkg_zip_ext.append(&vpkg_zip_ext,"default",defext[i]);
+    for(int i=0;i<4;i++) vpkg_zip_ext.append(&vpkg_zip_ext,"filter",single[i]);
+    const char*mk[]={"multi_7z","multi_zip","multi_rar"};
+    for(int g=0;g<3;g++){
+        list*l=vpkg_zip_ext.at(&vpkg_zip_ext,mk[g]);
+        for(int i=0;i<l->n;i++) vpkg_zip_ext.append(&vpkg_zip_ext,"filter",l->v[i]);
+    }
+
+    vpkg_download_proxy=kv_map_new();
+    const char*px[][2]={
+        {"https://github.com/","gh/"},{"https://gist.github.com/","gist/"},
+        {"https://gitlab.com/","gl/"},{"https://gitea.com/","gitea/"},
+        {"https://codeberg.org/","codeberg/"},{"https://sourceforge.net/","sf/"},
+        {"https://android.googlesource.com/","aosp/"},{"https://huggingface.co/","hf/"},
+        {"https://civitai.com/","civitai/"},{"https://registry.npmjs.org/","npm/"},
+        {"https://pypi.org/","pypi/"},{"https://repo.anaconda.com/","conda/"},
+        {"https://conda.anaconda.org/","conda/community/"},{"https://repo1.maven.org/","maven/"},
+        {"https://downloads.apache.org/","apache/"},{"https://plugins.gradle.org/","gradle/"},
+        {"https://github.com/Homebrew/","homebrew/"},{"https://rubygems.org/","rubygems/"},
+        {"https://cran.r-project.org/","cran/"},{"https://www.cpan.org/","cpan/"},
+        {"https://tug.ctan.org/","ctan/"},{"https://proxy.golang.org/","golang/"},
+        {"https://api.nuget.org/","nuget/"},{"https://crates.io/","crates/"},
+        {"https://repo.packagist.org/","packagist/"},{"https://dl.flathub.org/","flathub/"},
+        {"https://deb.debian.org/","debian/"},{"https://archive.ubuntu.com/","ubuntu/"},
+        {"https://mirrors.kernel.org/fedora/","fedora/"},{"https://download.rockylinux.org/","rocky/"},
+        {"https://download.opensuse.org/","opensuse/"},{"https://geo.mirror.pkgbuild.com/","arch/"},
+        {"https://arxiv.org/","arxiv/"},{"https://f-droid.org/","fdroid/"},
+        {"https://updates.jenkins.io/","jenkins/"},
+    };
+    for(size_t i=0;i<sizeof px/sizeof px[0];i++){
+        strbuf t; sb_init(&t); sb_addf(&t,"https://xget.xi-xu.me/%s",px[i][1]);
+        vpkg_download_proxy.append(&vpkg_download_proxy,px[i][0],t.s); sb_free(&t);
+    }
+    vpkg_conf_default_build();
+    return vpkg_retvalu;
+}
+
+/* =====================================================================
+ * 01.配置解析: extra_config
+ * ===================================================================== */
+static const char *extra_config(void){
+
+    char *_resolve(const char*text,const char*platform,const char*name,
+                   const char*version,const char*local_path){
+        char*cur=_func_aux.strdup(text);
+        const char*ph[11]={"{vpkg_root}","{vpkg_system}","{vpkg_tool}","{vpkg_script}",
+                           "{vpkg_cache}","<platform>","<name>","<version>",
+                           "<website>","<local_path>","<symbol_excu>"};
+        const char*vl[11]={vpkg_root,vpkg_root_system,vpkg_root_tool,vpkg_root_script,
+                           vpkg_root_cache,platform,name,version,version,local_path,local_path};
+        for(int i=0;i<11;i++) _func_aux.replace_in(&cur,ph[i],vl[i]);
+        return cur;
+    }
+
+    const char *_item_match(void){
+        char*user=_func_aux.exists(vpkg_conf_path)?_func_aux.read(vpkg_conf_path):NULL;
+        if(!user) user=_func_aux.strdup("");
+        strbuf merged; sb_init(&merged);
+        sb_add(&merged,vpkg_conf_default); sb_add(&merged,"\n"); sb_add(&merged,user);
+        free(user);
+        list lines=list_new();
+        {
+            char*p=merged.s;
+            while(*p){
+                char*e=strchr(p,'\n'); size_t len=e?(size_t)(e-p):strlen(p);
+                if(len&&p[len-1]=='\r') len--;
+                char*raw=(char*)malloc(len+1); memcpy(raw,p,len); raw[len]=0;
+                char*probe=raw; while(*probe&&isspace((unsigned char)*probe)) probe++;
+                if(*probe=='#') *raw=0;
+                char*st=_func_aux.strip(raw);
+                if(*st) lines.append(&lines,raw);
+                free(st); free(raw);
+                if(!e) break;
+                p=e+1;
             }
-            _setlist(inst_new, nk, lst); free(nk);
         }
-        if (env_old) for (kv_node *m = env_old->head; m; m = m->next) {
-            char *nk = _resolve_placeholders(m->key, platform, name, version, new_lp);
-            str_list *lst = str_list_new();
-            str_list *old = m->val.as.list_val;
-            for (str_node *v = old ? old->head : NULL; v; v = v->next) {
-                char *nv = _resolve_placeholders(v->value, platform, name, version, new_lp);
-                str_list_add(lst, nv, NULL); free(nv);
+        sb_free(&merged);
+        list splits=list_new();
+        for(int i=0;i<lines.n;i++){
+            char*st=_func_aux.strip(lines.v[i]);
+            if(_func_aux.list_has(&vpkg_conf_symbol,st)){
+                char b[32]; snprintf(b,sizeof b,"%d",i); splits.append(&splits,b);
             }
-            _setlist(env_new, nk, lst); free(nk);
+            free(st);
         }
-        _setstr(t, "local_path", new_lp);
-        _setstr(t, "symbol_excu", new_sym);
-        _setdict(t, "install", inst_new);
-        _setdict(t, "env_arg", env_new);
-        free(new_lp); free(new_sym);
-    }
-    kv_map *scripts = _getdict(vpkg_sftw, "script");
-    for (kv_node *n = scripts->head; n; n = n->next) {
-        kv_map *s = n->val.as.dict_val;
-        char *new_lp = xstrdup(_getstr(s, "local_path"));
-        const char *keys[] = {"{vpkg_root}","{vpkg_system}","{vpkg_tool}","{vpkg_script}","{vpkg_cache}",
-                              "<platform>","<name>","<version>"};
-        const char *rks[] = {"root_vpkg","root_system","root_tool","root_script","root_cache"};
-        const char *platform = _getstr(s, "platform");
-        for (int i = 0; i < 5; i++) {
-            char *nx = str_replace_all(new_lp, keys[i], _getstr(vpkg_root_tree, rks[i]));
-            free(new_lp); new_lp = nx;
+        { char b[32]; snprintf(b,sizeof b,"%d",lines.n); splits.append(&splits,b); }
+        for(int b=0;b+1<splits.n;b++){
+            int lo=atoi(splits.v[b]), hi=atoi(splits.v[b+1]);
+            if(hi<=lo) continue;
+            strbuf block; sb_init(&block);
+            for(int i=lo;i<hi;i++){ sb_add(&block,lines.v[i]); sb_add(&block,"\n"); }
+            char*head=_func_aux.strip(lines.v[lo]);
+            if(!strcmp(head,"info->vpkg"))        vpkg_info.extra(&vpkg_info,block.s);
+            else if(!strcmp(head,"info->tool"))   vpkg_tool.extra(&vpkg_tool,block.s);
+            else if(!strcmp(head,"info->script")) vpkg_script.extra(&vpkg_script,block.s);
+            free(head); sb_free(&block);
         }
-        for (int i = 5; i < 8; i++) { char *nx = str_replace_all(new_lp, keys[i], platform); free(new_lp); new_lp = nx; }
-        _setstr(s, "local_path", new_lp);
-        free(new_lp);
+        lines.free(&lines); splits.free(&splits);
+        return vpkg_retvalu;
     }
-    for (kv_node *n = tools->head; n; n = n->next) {
-        kv_map *t = n->val.as.dict_val;
-        _setbool(t, "install_statu", path_exists(_getstr(t, "symbol_excu")));
-    }
-}
-typedef struct { kv_map *scripts; } _walk_add_ud;
-static void _walk_add_script(const char *path, const char *basename, void *ud) {
-    _walk_add_ud *u = (_walk_add_ud *)ud;
-    char *fname = xstrdup(basename);
-    char *dot = strrchr(fname, '.');
-    if (dot) *dot = 0;
-    char *content = read_whole(path);
-    if (content) {
-        kv_map *s = kv_map_new();
-        _setstr(s, "platform", "x64-win");
-        _setstr(s, "name", basename);
-        _setstr(s, "version", "void");
-        _setstr(s, "website", "void");
-        _setstr(s, "local_path", _getstr(vpkg_root_tree, "root_script"));
-        _setstr(s, "content", content);
-        _setbool(s, "install_statu", 1);
-        kv_map_remove(u->scripts, fname);
-        { value v; v.type = VAL_DICT; v.as.dict_val = s; kv_map_add(u->scripts, fname, &v); }
-        free(content);
-    }
-    free(fname);
-}
-static void _item_check(void) {
-    const char *platform = _getstr(vpkg_info, "platform");
-    const char *kinds[] = {"tool", "script"};
-    for (int k = 0; k < 2; k++) {
-        kv_map *m = _getdict(vpkg_sftw, kinds[k]);
-        str_list *del = str_list_new();
-        for (kv_node *n = m->head; n; n = n->next) {
-            if (strcmp(_getstr(n->val.as.dict_val, "platform"), platform) != 0) str_list_add(del, n->key, NULL);
+
+    const char *_item_extra(void){
+        for(int i=0;i<vpkg_tool.n;i++){
+            tool_node*t=&vpkg_tool.v[i];
+            char*new_lp=_resolve(t->local_path,t->platform,t->name,t->version,t->local_path);
+            char*new_sym=_resolve(t->symbol_excu,t->platform,t->name,t->version,new_lp);
+            free(t->local_path); t->local_path=new_lp;
+            free(t->symbol_excu); t->symbol_excu=new_sym;
+            kv_map*maps[2]={&t->install,&t->env_arg};
+            for(int m=0;m<2;m++){
+                kv_map*mp=maps[m];
+                for(int a=0;a<mp->n;a++){
+                    char*nk=_resolve(mp->v[a].key,t->platform,t->name,t->version,new_lp);
+                    free(mp->v[a].key); mp->v[a].key=nk;
+                    for(int bb=0;bb<mp->v[a].valu.n;bb++){
+                        char*nv=_resolve(mp->v[a].valu.v[bb],t->platform,t->name,t->version,new_lp);
+                        free(mp->v[a].valu.v[bb]); mp->v[a].valu.v[bb]=nv;
+                    }
+                }
+            }
         }
-        for (str_node *d = del->head; d; d = d->next) kv_map_remove(m, d->value);
-        str_list_free(del);
-    }
-    kv_map *tools = _getdict(vpkg_sftw, "tool");
-    kv_map *scripts = _getdict(vpkg_sftw, "script");
-    for (kv_node *n = tools->head; n; n = n->next)
-        _setbool(n->val.as.dict_val, "install_statu", path_exists(_getstr(n->val.as.dict_val, "symbol_excu")));
-    for (kv_node *n = scripts->head; n; n = n->next) {
-        kv_map *s = n->val.as.dict_val;
-        char *path = path_join(_getstr(s, "local_path"), _getstr(s, "name"));
-        _setbool(s, "install_statu", path_exists(path));
-        free(path);
-    }
-    _walk_add_ud ud = { scripts };
-    walk_dir(_getstr(vpkg_root_tree, "root_script"), _walk_add_script, &ud);
-    /* 安全: 只清理"不在软件库中"的目录, 避免 install_statu 判断异常误删已装软件 */
-    str_list *exist_tool = str_list_new();
-    for (kv_node *n = tools->head; n; n = n->next) str_list_add(exist_tool, n->key, NULL);
-    str_list *entries = str_list_new();
-    scandir_paths(_getstr(vpkg_root_tree, "root_tool"), NULL, entries);
-    for (str_node *n = entries->head; n; n = n->next) {
-        char *base = path_base(n->value);
-        if (!str_list_find(exist_tool, base)) {
-            rmtree_rec(n->value);
-            log_warn(xfmt("warn->tool_dir: del the illegal dir...>%s<", base));
+        for(int i=0;i<vpkg_script.n;i++){
+            script_node*s=&vpkg_script.v[i];
+            const char*ph[8]={"{vpkg_root}","{vpkg_system}","{vpkg_tool}","{vpkg_script}",
+                              "{vpkg_cache}","<platform>","<name>","<version>"};
+            const char*vl[8]={vpkg_root,vpkg_root_system,vpkg_root_tool,vpkg_root_script,
+                              vpkg_root_cache,s->platform,s->platform,s->platform};
+            for(int k=0;k<8;k++) _func_aux.replace_in(&s->local_path,ph[k],vl[k]);
         }
-        free(base);
+        return vpkg_retvalu;
     }
-    str_list_free(entries); str_list_free(exist_tool);
-}
-static void _install_script_all(void) {
-    kv_map *scripts = _getdict(vpkg_sftw, "script");
-    for (kv_node *n = scripts->head; n; n = n->next) {
-        kv_map *s = n->val.as.dict_val;
-        char *path = path_join(_getstr(s, "local_path"), _getstr(s, "name"));
-        if (!_getbool(s, "install_statu")) {
-            write_whole(path, _getstr(s, "content"));
-            log_info(xfmt("info->func:extra_config._install_script, install script...>%s<", path));
+
+    const char *_item_check(void){
+        const char *unique_handle(void){
+            tool_node*pixi=vpkg_tool.at(&vpkg_tool,"pixi");
+            if(!pixi) return vpkg_retvalu;
+            script_node*s=vpkg_script.append(&vpkg_script,"prefix");
+            _func_aux.setstr(&s->platform,"x64-win");
+            _func_aux.setstr(&s->version,"1.0");
+            _func_aux.setstr(&s->website,"void");
+            char*lp=_func_aux.join(vpkg_root_script,"prefix.bat");
+            _func_aux.setstr(&s->local_path,lp); free(lp);
+            strbuf c; sb_init(&c);
+            sb_addf(&c,"@echo off\ncall %s shell --manifest-path %s/pixi.toml",
+                    pixi->symbol_excu,pixi->local_path);
+            _func_aux.setstr(&s->content,c.s); sb_free(&c);
+            s->install_statu=_func_aux.exists(s->local_path);
+            if(pixi->install_statu){
+                if(!s->install_statu)
+                    log_warn("warn->pixi installed but prefix script miss...>%s<",s->local_path);
+                pixi->install_statu=s->install_statu;
+            }
+            return vpkg_retvalu;
         }
-        free(path);
+        const char*platform=vpkg_info.get(&vpkg_info,"platform");
+        for(int i=vpkg_tool.n-1;i>=0;i--)
+            if(strcmp(vpkg_tool.v[i].platform,platform)) vpkg_tool.delete(&vpkg_tool,vpkg_tool.v[i].name);
+        for(int i=vpkg_script.n-1;i>=0;i--)
+            if(strcmp(vpkg_script.v[i].platform,platform)) vpkg_script.delete(&vpkg_script,vpkg_script.v[i].name);
+        _func_aux.makedirs(vpkg_root_system);
+        const char*ds[3]={vpkg_root_cache,vpkg_root_tool,vpkg_root_script};
+        for(int i=0;i<3;i++)
+            if(!_func_aux.exists(ds[i])){ _func_aux.makedirs(ds[i]); log_warn("info->creat dir...>%s<",ds[i]); }
+        for(int i=0;i<vpkg_tool.n;i++)   vpkg_tool.v[i].install_statu=_func_aux.exists(vpkg_tool.v[i].symbol_excu);
+        for(int i=0;i<vpkg_script.n;i++) vpkg_script.v[i].install_statu=_func_aux.exists(vpkg_script.v[i].local_path);
+        unique_handle();
+        return vpkg_retvalu;
     }
-}
-static void extra_config(void) {
-    char *user_text = NULL;
-    if (path_exists(vpkg_config_file)) user_text = read_whole(vpkg_config_file);
-    char *merged = user_text
-        ? xfmt("%s\n%s", vpkg_config_default, user_text)
-        : xstrdup(vpkg_config_default);
-    free(user_text);
-    _item_match(merged);
-    free(merged);
+
+    const char *_vpkg_root_extra(void){
+        const char*platform=vpkg_info.get(&vpkg_info,"platform");
+        char*t;
+        t=_func_aux.join(vpkg_root,platform);         _func_aux.setstr(&vpkg_root_system,t); free(t);
+        t=_func_aux.join(vpkg_root_system,"tool");    _func_aux.setstr(&vpkg_root_tool,t);   free(t);
+        t=_func_aux.join(vpkg_root_system,"script");  _func_aux.setstr(&vpkg_root_script,t); free(t);
+        t=_func_aux.join(vpkg_root_system,"cache");   _func_aux.setstr(&vpkg_root_cache,t);  free(t);
+        t=_func_aux.join(vpkg_root_cache,"extra_dir");_func_aux.setstr(&vpkg_root_extra,t);  free(t);
+        return vpkg_retvalu;
+    }
+
+    const char *_install_script(void){
+        for(int i=0;i<vpkg_script.n;i++){
+            script_node*s=&vpkg_script.v[i];
+            if(s->install_statu) continue;
+            vpkg_script.write(&vpkg_script,s->name);
+        }
+        return vpkg_retvalu;
+    }
+
+    if(!_func_aux.exists(vpkg_conf_path)) log_warn("warn->config file miss...>%s<",vpkg_conf_path);
+    _item_match();
+    _vpkg_root_extra();
     _item_extra();
     _item_check();
-    _install_script_all();
+    _install_script();
+    return vpkg_retvalu;
 }
 
-/* ============================================================
- * extra_command
- * ============================================================ */
-static int _check_basic_sftw_statu(void) {
-    int ok = 1;
-    kv_map *tools = _getdict(vpkg_sftw, "tool");
-    for (str_node *n = vpkg_sftw_tool_basic->head; n; n = n->next) {
-        kv_map *t = _getdict(tools, n->value);
-        if (!t || !_getbool(t, "install_statu")) { ok = 0; log_erro(xfmt("erro->lack of basic sftw...>%s<", n->value)); }
+/* =====================================================================
+ * 02.命令解析: extra_command
+ * ===================================================================== */
+static const char *extra_command(int argc,char **argv){
+
+    bool _check_basic_sftw_statu(void){
+        bool ok=true;
+        for(int i=0;i<vpkg_tool_basic.n;i++){
+            tool_node*t=vpkg_tool.at(&vpkg_tool,vpkg_tool_basic.v[i]);
+            if(!t||!t->install_statu){ ok=false; log_erro("erro->lack of basic sftw...>%s<",vpkg_tool_basic.v[i]); }
+        }
+        return ok;
     }
-    return ok;
-}
-static void _clean_dir(const char *aim_path) {
-    if (!path_exists(aim_path)) {
-        log_warn(xfmt("warn->not exists the dir...>%s<", aim_path));
-        return;
+    void _get_cli_arg(const char**cmd_type,list*cmd_valu){
+        *cmd_valu=list_new();
+        if(argc==1){ *cmd_type=vpkg_retvalu; return; }
+        *cmd_type=argv[1];
+        for(int i=2;i<argc;i++) cmd_valu->append(cmd_valu,argv[i]);
     }
-    rmtree_rec(aim_path);
-    mkdir_single(aim_path);
-    log_warn(xfmt("warn->clean the dir...>%s<", aim_path));
-}
-static int _system_run_cmd(const char *cmd) {
-    int rc = system(cmd);
-    if (rc != 0) log_erro(xfmt("erro->_system_run_cmd...%s", cmd));
-    return rc == 0;
-}
-static int _file_download(const char *file_url, const char *out_dir) {
-    char *real = xstrdup(file_url);
-    if (_getbool(vpkg_info, "proxy")) {
-        for (kv_node *n = vpkg_download_proxy->head; n; n = n->next) {
-            if (strstr(real, n->key)) {
-                char *nx = str_replace_all(real, n->key, n->val.as.str);
-                free(real); real = nx;
+    bool _system_run_cmd(char*const cmd[]){
+        int rc=_func_aux.run(cmd,NULL);
+        if(rc!=0){
+            strbuf j; sb_init(&j);
+            for(int i=0;cmd[i];i++){ if(i) sb_add(&j," "); sb_add(&j,cmd[i]); }
+            log_erro("erro->_system_run_cmd...%s",j.s); sb_free(&j);
+        }
+        return rc==0;
+    }
+    bool _file_download(const char*file_url,const char*out_dir){
+        char*real_url=_func_aux.strdup(file_url);
+        if(vpkg_info.getbool(&vpkg_info,"switch_proxy")){
+            for(int i=0;i<vpkg_download_proxy.n;i++){
+                const char*pre=vpkg_download_proxy.v[i].key;
+                if(strstr(real_url,pre))
+                    _func_aux.replace_in(&real_url,pre,_func_aux.kv_first(&vpkg_download_proxy,pre));
             }
         }
-    }
-    kv_map *tools = _getdict(vpkg_sftw, "tool");
-    kv_map *aria2 = _getdict(tools, "aria2");
-    kv_map *wget = _getdict(tools, "wget");
-    int aria2_statu = aria2 ? _getbool(aria2, "install_statu") : 0;
-    const char *aria2_excu = aria2 ? _getstr(aria2, "symbol_excu") : "";
-    int wget_statu = wget ? _getbool(wget, "install_statu") : 0;
-    const char *wget_excu = wget ? _getstr(wget, "symbol_excu") : "";
-    char *cmd;
-    if (aria2_statu || !wget_statu) {
-        cmd = xfmt("\"%s\" \"%s\" --dir=\"%s\" --allow-overwrite=true --max-connection-per-server=16 --min-split-size=1M",
-                   aria2_excu, real, out_dir);
-    } else {
-        cmd = xfmt("\"%s\" -P \"%s\" \"%s\"", wget_excu, out_dir, real);
-    }
-    log_info(xfmt("info->running command...\n\t%s", cmd));
-    int rc = system(cmd);
-    if (rc != 0) log_erro(xfmt("erro->download failed (code=%d): %s", rc, file_url));
-    free(cmd); free(real);
-    return rc == 0;
-}
-static int _file_unzip(const char *file_path, const char *out_dir) {
-    kv_map *tools = _getdict(vpkg_sftw, "tool");
-    kv_map *a7z = _getdict(tools, "a7z");
-    const char *exe = a7z ? _getstr(a7z, "symbol_excu") : "";
-    char *cmd = xfmt("\"%s\" x \"%s\" -o\"%s\" -y", exe, file_path, out_dir);
-    log_info(xfmt("info->running command...\n\t%s", cmd));
-    int rc = system(cmd);
-    if (rc != 0) log_erro(xfmt("erro->unzip failed (code=%d): %s", rc, file_path));
-    free(cmd);
-    return rc == 0;
-}
-static void _cmd_help(void) {
-    log_warn("info->vpkg sftw info start!!!");
-    for (kv_node *n = vpkg_info->head; n; n = n->next) {
-        if (n->val.type == VAL_STR)  log_info(xfmt("\t%-12s->\t%s", n->key, n->val.as.str));
-        else if (n->val.type == VAL_BOOL) log_info(xfmt("\t%-12s->\t%s", n->key, n->val.as.bool_val ? "True" : "False"));
-    }
-    log_warn("info->vpkg usage...>vpkg \\[command] \\[argument]<");
-    for (str_node *n = vpkg_cmd->head; n; n = n->next)
-        log_info(xfmt("\tsupport command: %s", n->value));
-    log_warn("info->vpkg sftw info end!!!");
-}
-static void _cmd_list(void) {
-    log_warn("info->list software install status!!!");
-    log_info(xfmt("\t%-15s->%-15s->%-10s", "name", "install_status", "website"));
-    kv_map *tools = _getdict(vpkg_sftw, "tool");
-    for (kv_node *n = tools->head; n; n = n->next) {
-        kv_map *t = n->val.as.dict_val;
-        const char *nm = _getstr(t, "name");
-        const char *web = _getstr(t, "website");
-        int st = _getbool(t, "install_statu");
-        if (st) log_info(xfmt("\t%-15s->%-15s->%-10s", nm, "True", web));
-        else    log_erro(xfmt("\t%-15s->%-15s->%-10s", nm, "False", web));
-    }
-}
-/* 修复: env_path 用副本, 防止 _putenv_s 后指针悬空 */
-static void _cmd_shell(void) {
-#ifdef _WIN32
-    const char *orig_path = getenv("PATH");
-    char *env_path = xstrdup(orig_path ? orig_path : "");
-    kv_map *tools = _getdict(vpkg_sftw, "tool");
-    for (kv_node *n = tools->head; n; n = n->next) {
-        kv_map *t = n->val.as.dict_val;
-        if (!_getbool(t, "install_statu")) continue;
-        kv_map *em = _getdict(t, "env_arg");
-        if (!em) continue;
-        for (kv_node *m = em->head; m; m = m->next) {
-            str_list *lst = m->val.as.list_val;
-            size_t total = 1;
-            for (str_node *s = lst ? lst->head : NULL; s; s = s->next) total += strlen(s->value) + 1;
-            char *buf = (char *)calloc(1, total);
-            int first = 1;
-            for (str_node *s = lst ? lst->head : NULL; s; s = s->next) {
-                if (!first) strcat(buf, ";");
-                strcat(buf, s->value); first = 0;
-            }
-            const char *old = getenv(m->key);
-            char *combined = (old && *old) ? xfmt("%s;%s", old, buf) : xstrdup(buf);
-            _putenv_s(m->key, combined);
-            free(combined); free(buf);
+        const char*sel=vpkg_info.get(&vpkg_info,"switch_downTool");
+        tool_node*aria2=vpkg_tool.at(&vpkg_tool,"aria2"), *wget=vpkg_tool.at(&vpkg_tool,"wget");
+        char*cmd[8]={0}; int cn=0;
+        strbuf dirarg; sb_init(&dirarg);
+        if(aria2&&aria2->install_statu&&!strcmp(sel,"aria2")){
+            sb_addf(&dirarg,"--dir=%s",out_dir);
+            cmd[cn++]=aria2->symbol_excu; cmd[cn++]=real_url; cmd[cn++]=dirarg.s;
+            cmd[cn++]=(char*)"--allow-overwrite=true"; cmd[cn++]=(char*)"--max-connection-per-server=16";
         }
+        if(wget&&wget->install_statu&&!strcmp(sel,"wget")){
+            cn=0;
+            cmd[cn++]=wget->symbol_excu; cmd[cn++]=(char*)"-P"; cmd[cn++]=(char*)out_dir; cmd[cn++]=real_url;
+        }
+        cmd[cn]=NULL;
+        if(!cn){ log_erro("erro->no download tool (aria2 or wget)..."); sb_free(&dirarg); free(real_url); return false; }
+        strbuf j; sb_init(&j);
+        for(int i=0;cmd[i];i++){ if(i) sb_add(&j," "); sb_add(&j,cmd[i]); }
+        log_info("info->running command...\n\t%s",j.s); sb_free(&j);
+        int rc=_func_aux.run(cmd,NULL);
+        if(rc!=0) log_erro("erro->download failed (code=%d): %s",rc,file_url);
+        sb_free(&dirarg); free(real_url);
+        return rc==0;
     }
-    {
-        const char *script_dir = _getstr(vpkg_root_tree, "root_script");
-        char *newpath = xfmt("%s;%s", env_path, script_dir);
-        _putenv_s("PATH", newpath);
-        free(newpath);
+    bool _file_unzip(const char*file_path,const char*out_dir){
+        tool_node*a7z=vpkg_tool.at(&vpkg_tool,"a7z");
+        if(!a7z){ log_erro("erro->unzip failed, a7z missing..."); return false; }
+        strbuf o; sb_init(&o); sb_addf(&o,"-o%s",out_dir);
+        char*cmd[6]={a7z->symbol_excu,(char*)"x",(char*)file_path,o.s,(char*)"-y",NULL};
+        log_info("info->running command...\n\t%s x %s %s -y",cmd[0],file_path,o.s);
+        int rc=_func_aux.run(cmd,NULL);
+        if(rc!=0) log_erro("erro->unzip failed (code=%d): %s",rc,file_path);
+        sb_free(&o);
+        return rc==0;
     }
-    free(env_path);
-    system("title vpkg && cmd /k \"prompt (vpkg) $P$G\"");
-    exit(0);
-#endif
-}
-static void _get_file_and_dir(const char *aim_path, str_list *out_files, str_list *out_dirs) {
-    scandir_paths(aim_path, out_files, out_dirs);
-}
-static str_list *_get_differ_item(str_list *a, str_list *b) {
-    str_list *r = str_list_new();
-    for (str_node *n = b ? b->head : NULL; n; n = n->next)
-        if (!a || !str_list_find(a, n->value)) str_list_add(r, n->value, NULL);
-    return r;
-}
-static char *_get_stop_dir(const char *aim_path) {
-    char *cur = xstrdup(aim_path);
-    while (1) {
-        str_list *files = str_list_new(), *dirs = str_list_new();
-        scandir_paths(cur, files, dirs);
-        size_t nf = 0, nd = 0;
-        const char *first_dir = NULL;
-        for (str_node *n = files->head; n; n = n->next) {
-            char *b = path_base(n->value); if (b[0] != '.') nf++; free(b);
-        }
-        for (str_node *n = dirs->head; n; n = n->next) {
-            char *b = path_base(n->value);
-            if (b[0] != '.') { nd++; if (!first_dir) first_dir = n->value; }
-            free(b);
-        }
-        char *next = (nf + nd == 1 && nd == 1 && first_dir) ? xstrdup(first_dir) : NULL;
-        str_list_free(files); str_list_free(dirs);
-        if (!next) return cur;
-        free(cur); cur = next;
+    const char *_cmd_help(list*cmd_valu){
+        (void)cmd_valu;
+        log_warn("info->vpkg sftw info start!!!");
+        vpkg_info.print(&vpkg_info);
+        log_warn("info->vpkg usage...>vpkg [command] [argument]<");
+        for(int i=0;i<vpkg_cmd.n;i++) log_info("\tsupport command: %s",vpkg_cmd.v[i]);
+        log_warn("info->vpkg sftw info end!!!");
+        return vpkg_retvalu;
     }
-}
-static void _cmd_install_install_script(const char *script_name) {
-    kv_map *scripts = _getdict(vpkg_sftw, "script");
-    kv_map *s = _getdict(scripts, script_name);
-    if (!s) { log_erro(xfmt("erro->not exist script config...>%s<", script_name)); return; }
-    char *path = path_join(_getstr(s, "local_path"), _getstr(s, "name"));
-    write_whole(path, _getstr(s, "content"));
-    free(path);
-}
-/* 修复: 返回 int, 让 _cmd_install 感知失败 */
-static int _install_sftw(const char *tool_name) {
-    kv_map *tools = _getdict(vpkg_sftw, "tool");
-    kv_map *t = _getdict(tools, tool_name);
-    if (!t) return 0;
-    const char *cache_dir = _getstr(vpkg_root_tree, "root_cache");
-    const char *extra_dir = _getstr(vpkg_root_tree, "root_extra");
-    _clean_dir(cache_dir);
-    if (!path_exists(extra_dir)) mkdirs(extra_dir);
-    str_list *cache_init_files = str_list_new(), *dummy = str_list_new();
-    _get_file_and_dir(cache_dir, cache_init_files, dummy);
-    str_list_free(dummy);
-    kv_map *install = _getdict(t, "install");
-    for (kv_node *item = install->head; item; item = item->next) {
-        const char *install_dir = item->key;
-        str_list *urls = item->val.as.list_val;
-        mkdirs(install_dir);
-        _clean_dir(install_dir);
-        for (str_node *u = urls ? urls->head : NULL; u; u = u->next) {
-            if (!_file_download(u->value, cache_dir)) {
-                log_erro(xfmt("erro->abort install %s, download failed", tool_name));
-                str_list_free(cache_init_files);
-                return 0;
-            }
+    const char *_cmd_list(list*cmd_valu){
+        (void)cmd_valu;
+        const char*dash="\t----------------------------------------";
+        log_warn("info->list software install status!!!");
+        log_info("%s",dash);
+        log_info("\t%-15s->%-15s->%-10s","tool_name","install_status","website");
+        log_info("%s",dash);
+        for(int i=0;i<vpkg_tool.n;i++){
+            tool_node*t=&vpkg_tool.v[i];
+            if(t->install_statu) log_info("\t%-15s->%-15s->%-10s",t->name,"True",t->website);
+            else                 log_erro("\t%-15s->%-15s->%-10s",t->name,"False",t->website);
         }
-        str_list *cache_over_files = str_list_new(), *dd = str_list_new();
-        _get_file_and_dir(cache_dir, cache_over_files, dd);
-        str_list_free(dd);
-        str_list *diff = _get_differ_item(cache_init_files, cache_over_files);
-        str_list *pack_file = str_list_new(), *move_file = str_list_new();
-        str_list *default_ext = _getlist(vpkg_zip_ext, "default");
-        for (str_node *n = diff->head; n; n = n->next) {
-            char *base = path_base(n->value);
-            int ispack = 0;
-            for (str_node *e = default_ext ? default_ext->head : NULL; e; e = e->next) {
-                size_t L = strlen(base), E = strlen(e->value);
-                if (L >= E && !strcmp(base + L - E, e->value)) { ispack = 1; break; }
-            }
-            if (ispack) str_list_add(pack_file, n->value, NULL);
-            else        str_list_add(move_file, n->value, NULL);
-            free(base);
+        log_info("\n");
+        log_info("%s",dash);
+        log_info("\t%-15s->%-15s->%-10s","script_name","install_status","website");
+        log_info("%s",dash);
+        for(int i=0;i<vpkg_script.n;i++){
+            script_node*s=&vpkg_script.v[i];
+            if(s->install_statu) log_info("\t%-15s->%-15s->%-10s",s->name,"True",s->website);
+            else                 log_erro("\t%-15s->%-15s->%-10s",s->name,"False",s->website);
         }
-        for (str_node *n = pack_file->head; n; n = n->next) {
-            _clean_dir(extra_dir);
-            if (!_file_unzip(n->value, extra_dir)) {
-                log_erro(xfmt("erro->abort install %s, unzip failed", tool_name));
-                str_list_free(cache_init_files); str_list_free(cache_over_files);
-                str_list_free(diff); str_list_free(pack_file); str_list_free(move_file);
-                return 0;
-            }
-            char *stop = _get_stop_dir(extra_dir);
-            copy_tree(stop, install_dir);
-            free(stop);
-        }
-        for (str_node *n = move_file->head; n; n = n->next) {
-            char *base = path_base(n->value);
-            char *dest = path_join(install_dir, base);
-            if (path_exists(dest)) remove(dest);
-            rename(n->value, dest);
-            free(base); free(dest);
-        }
-        str_list_free(cache_over_files);
-        str_list_free(diff); str_list_free(pack_file); str_list_free(move_file);
+        log_info("%s",dash);
+        return vpkg_retvalu;
     }
-    str_list_free(cache_init_files);
-    return 1;
-}
-static void _unique_handle(const char *tool_name) {
-    kv_map *tools = _getdict(vpkg_sftw, "tool");
-    kv_map *t = _getdict(tools, tool_name);
-    if (!strcmp(tool_name, "pixi")) {
-        log_info("info->install DLC(init home) for...>pixi<");
-        char *cmd = xfmt("\"%s\" init \"%s\"", _getstr(t, "symbol_excu"), _getstr(t, "local_path"));
-        _system_run_cmd(cmd); free(cmd);
-        kv_map *s = kv_map_new();
-        _setstr(s, "platform", "x64-win"); _setstr(s, "name", "prefix.bat");
-        _setstr(s, "version", "1.0"); _setstr(s, "website", "void");
-        _setstr(s, "local_path", _getstr(vpkg_root_tree, "root_script"));
-        kv_map *pixi = _getdict(tools, "pixi");
-        char *c = xfmt("@echo off\ncall %s shell --manifest-path %s/pixi.toml",
-                       _getstr(pixi, "symbol_excu"), _getstr(pixi, "local_path"));
-        _setstr(s, "content", c); free(c);
-        _setbool(s, "install_statu", 0);
-        kv_map *scripts = _getdict(vpkg_sftw, "script");
-        kv_map_remove(scripts, "prefix");
-        { value v; v.type = VAL_DICT; v.as.dict_val = s; kv_map_add(scripts, "prefix", &v); }
-        _cmd_install_install_script("prefix");
-    }
-    if (!strcmp(tool_name, "python")) {
-        log_info("info->install DLC(pip) for...>python<");
-        kv_map *inst = _getdict(t, "install");
-        const char *path_install = inst ? inst->head->key : "";
-        char *file_pth = NULL, *file_pip = NULL, *file_py = NULL;
-        str_list *files = str_list_new(), *dd = str_list_new();
-        _get_file_and_dir(path_install, files, dd);
-        str_list_free(dd);
-        for (str_node *n = files->head; n; n = n->next) {
-            size_t L = strlen(n->value);
-            if (L >= 5 && !strcmp(n->value + L - 5, "._pth")) { free(file_pth); file_pth = xstrdup(n->value); }
-            if (L >= 10 && !strcmp(n->value + L - 10, "get-pip.py")) { free(file_pip); file_pip = xstrdup(n->value); }
-            if (L >= 10 && !strcmp(n->value + L - 10, "python.exe")) { free(file_py); file_py = xstrdup(n->value); }
+    const char *_cmd_shell(list*cmd_valu){
+        (void)cmd_valu;
+        kv_map shell_var=kv_map_new();
+        const char*path_key="PATH";
+        char**base_env = vpkg_os_win ? _environ : environ;
+        for(char**e=base_env;*e;e++){
+            char*eq=strchr(*e,'='); if(!eq) continue;
+            size_t kl=(size_t)(eq-*e);
+            char*k=(char*)malloc(kl+1); memcpy(k,*e,kl); k[kl]=0;
+            char*v=_func_aux.strdup(eq+1); _func_aux.slash(v);
+            shell_var.append(&shell_var,k,v);
+            bool ispath=(kl==4);
+            if(ispath){ const char*pw="path"; for(int i=0;i<4;i++) if(tolower((unsigned char)k[i])!=pw[i]) ispath=false; }
+            if(ispath) path_key=shell_var.v[shell_var.find(&shell_var,k)].key;
+            free(k); free(v);
         }
-        str_list_free(files);
-        if (file_pth) {
-            char *content = read_whole(file_pth);
-            if (content) {
-                char *replaced = str_replace_all(content, "#import site", "import site");
-                write_whole(file_pth, replaced);
-                free(replaced); free(content);
-            }
-        }
-        if (file_pth && file_pip && file_py) {
-            char *cmd = xfmt("\"%s\" \"%s\"", file_py, file_pip);
-            _system_run_cmd(cmd); free(cmd);
-        }
-        free(file_pth); free(file_pip); free(file_py);
-    }
-    if (!strcmp(tool_name, "rust")) {
-        log_info("info->install DLC for...>rust<");
-        kv_map *em = _getdict(t, "env_arg");
-        str_list *rh = _getlist(em, "rustup_home"), *ch = _getlist(em, "cargo_home");
-        if (rh && rh->head) _putenv_s("rustup_home", rh->head->value);
-        if (ch && ch->head) _putenv_s("cargo_home", ch->head->value);
-        char *cmd = xfmt("\"%s\"", _getstr(t, "symbol_excu"));
-        _system_run_cmd(cmd); free(cmd);
-    }
-    if (!strcmp(tool_name, "lua")) {
-        log_info("info->install DLC(luarocks config.lua) for...>lua<");
-        kv_map *lua = _getdict(tools, "lua");
-        const char *lua_root = _getstr(lua, "local_path");
-        char *lua_include = xfmt("%s/include", lua_root);
-        char *lua_excu = xstrdup(_getstr(lua, "symbol_excu"));
-        {
-            str_list *files = str_list_new(), *dd = str_list_new();
-            scandir_paths(lua_root, files, dd);
-            str_list_free(dd);
-            for (str_node *n = files->head; n; n = n->next) {
-                char *b = path_base(n->value);
-                if (!strncmp(b, "luac", 4) && strlen(b) > 4 && !strcmp(b + strlen(b) - 4, ".exe")) {
-                    free(lua_excu); lua_excu = xstrdup(n->value);
+        for(int i=0;i<vpkg_tool.n;i++){
+            tool_node*t=&vpkg_tool.v[i];
+            if(!t->install_statu) continue;
+            for(int a=0;a<t->env_arg.n;a++){
+                const char*key=t->env_arg.v[a].key;
+                char*val=(char*)_func_aux.kv_join(&t->env_arg,key);
+                const char*exist=NULL;
+                for(int m=0;m<shell_var.n&&!exist;m++){
+                    const char*ek=shell_var.v[m].key;
+                    if(strlen(ek)!=strlen(key)) continue;
+                    bool same=true;
+                    for(size_t z=0;z<strlen(key);z++)
+                        if(tolower((unsigned char)ek[z])!=tolower((unsigned char)key[z])){ same=false; break; }
+                    if(same) exist=ek;
                 }
-                free(b);
+                if(exist){
+                    strbuf nv; sb_init(&nv);
+                    sb_addf(&nv,"%s;%s",_func_aux.kv_first(&shell_var,exist),val);
+                    shell_var.change(&shell_var,exist,nv.s); sb_free(&nv);
+                } else shell_var.append(&shell_var,key,val);
+                free(val);
             }
-            str_list_free(files);
         }
-        char *lua_copy = xfmt("%s/lua.exe", lua_root);
-        copy_file(lua_excu, lua_copy);
-        char *content = xfmt(
-            "lua_version = \"5.5.0\"\n"
-            "rocks_trees = {\n"
-            "\t{name = \"user\",root = \"%s\",},\n"
-            "}\n"
-            "variables = {\n"
-            "\tCC = \"gcc\",\n"
-            "\tCXX = \"g++\",\n"
-            "\tLINKFLAGS = \"-shared\",\n"
-            "\tLUA_VERSION = \"5.5.0\",\n"
-            "\tLUA = \"%s\",\n"
-            "\tLUA_BINDIR = \"%s\",\n"
-            "\tLUA_INCDIR = \"%s\",\n"
-            "\tLUA_LIBDIR = \"%s\",\n"
-            "}", lua_root, lua_copy, lua_root, lua_include, lua_root);
-        kv_map *s = kv_map_new();
-        _setstr(s, "platform", "x64-win");
-        _setstr(s, "name", "config.lua");
-        _setstr(s, "version", "v1.0");
-        _setstr(s, "website", "void");
-        _setstr(s, "local_path", lua_root);
-        _setstr(s, "content", content);
-        _setbool(s, "install_statu", 0);
-        kv_map *scripts = _getdict(vpkg_sftw, "script");
-        kv_map_remove(scripts, "luarocks_config");
-        { value v; v.type = VAL_DICT; v.as.dict_val = s; kv_map_add(scripts, "luarocks_config", &v); }
-        _cmd_install_install_script("luarocks_config");
-        free(content); free(lua_copy); free(lua_include); free(lua_excu);
+        {
+            if(shell_var.find(&shell_var,path_key)<0) shell_var.append(&shell_var,path_key,"");
+            strbuf nv; sb_init(&nv);
+            sb_addf(&nv,"%s;%s",_func_aux.kv_first(&shell_var,path_key),vpkg_root_script);
+            shell_var.change(&shell_var,path_key,nv.s); sb_free(&nv);
+        }
+        if(vpkg_os_win){
+            char**envp=(char**)malloc((size_t)(shell_var.n+1)*sizeof(char*));
+            for(int i=0;i<shell_var.n;i++){
+                strbuf it; sb_init(&it);
+                sb_addf(&it,"%s=%s",shell_var.v[i].key,_func_aux.kv_first(&shell_var,shell_var.v[i].key));
+                envp[i]=sb_take(&it);
+            }
+            envp[shell_var.n]=NULL;
+            char*cmd[4]={(char*)"cmd",(char*)"/k",(char*)"title vpkg && prompt (vpkg) $P$G",NULL};
+            _func_aux.run(cmd,envp);
+            for(int i=0;i<shell_var.n;i++) free(envp[i]);
+            free(envp); shell_var.free(&shell_var);
+            exit(0);
+        }
+        shell_var.free(&shell_var);
+        return vpkg_retvalu;
     }
-}
-/* 修复: 检查 _install_sftw 返回值, 失败不跑 _unique_handle */
-static void _cmd_install(const char *tool_name) {
-    log_info("info->cheak the repo for aim sftw...");
-    if (!tool_name || !*tool_name || !strcmp(tool_name, vpkg_placeHolder)) {
-        log_erro("erro->command “install” argu is empty...");
-        return;
+    const char *_cmd_clean_cache(list*cmd_valu){
+        (void)cmd_valu;
+        log_warn("info->clean cache dir!!!");
+        _func_aux.purge_trash(vpkg_root_cache);
+        _func_aux.clean_dir(vpkg_root_cache);
+        _func_aux.makedirs(vpkg_root_extra);
+        log_info("info->clean_cache success...>%s<",vpkg_root_cache);
+        return vpkg_retvalu;
     }
-    kv_map *tools = _getdict(vpkg_sftw, "tool");
-    if (!_getdict(tools, tool_name)) {
-        log_erro(xfmt("erro->platform...>%s<...the repo not contain...>%s<", _getstr(vpkg_info, "platform"), tool_name));
-        return;
+    const char *_cmd_clean_script(list*cmd_valu){
+        (void)cmd_valu;
+        log_warn("info->clean script dir!!!");
+        _func_aux.purge_trash(vpkg_root_script);
+        _func_aux.clean_dir(vpkg_root_script);
+        for(int i=0;i<vpkg_script.n;i++){
+            script_node*s=&vpkg_script.v[i];
+            s->install_statu=false;
+            vpkg_script.write(&vpkg_script,s->name);
+        }
+        log_info("info->clean_script success...>%s<",vpkg_root_script);
+        return vpkg_retvalu;
     }
-    log_info("info->check the basic sftw...");
-    if (!_check_basic_sftw_statu()) {
-        log_erro("erro->lack of basic sftw...");
-        return;
+    const char *_cmd_clean(list*cmd_valu){
+        (void)cmd_valu;
+        log_warn("info->clean cache dir (strict mode)!!!");
+        _func_aux.clean_strict(vpkg_root_cache);
+        _func_aux.makedirs(vpkg_root_extra);
+        log_info("info->clean success...>%s<",vpkg_root_cache);
+        return vpkg_retvalu;
     }
-    kv_map *t = _getdict(tools, tool_name);
-    if (_getbool(t, "install_statu")) {
-        log_info(xfmt("info->the sftw >%s< already install!!!", tool_name));
-        return;
+    const char *_cmd_install(const char*tool_name){
+
+        const char *_install_script(const char*script_name){
+            return vpkg_script.write(&vpkg_script,script_name);
+        }
+        const char *_install_sftw(const char*tname){
+            tool_node*t=vpkg_tool.at(&vpkg_tool,tname); if(!t) return vpkg_retvalu;
+            const char*cache_dir=vpkg_root_cache;
+            char*extra_dir=_func_aux.join(cache_dir,"extra_dir");
+
+            _func_aux.purge_trash(cache_dir);
+            if(!_func_aux.clean_dir(cache_dir)){
+                log_erro("erro->abort install %s, cache not clean",tname);
+                free(extra_dir); return vpkg_retvalu;
+            }
+            _func_aux.makedirs(extra_dir);
+            list cache_init_file, tmpd;
+            _func_aux.get_file_and_dir(cache_dir,&cache_init_file,&tmpd); tmpd.free(&tmpd);
+
+            for(int a=0;a<t->install.n;a++){
+                const char*install_dir=t->install.v[a].key;
+                list*url_list=&t->install.v[a].valu;
+                _func_aux.makedirs(install_dir);
+                if(!_func_aux.clean_dir(install_dir)){
+                    log_erro("erro->abort install %s, install dir not clean",tname);
+                    cache_init_file.free(&cache_init_file); free(extra_dir);
+                    return vpkg_retvalu;
+                }
+                for(int bb=0;bb<url_list->n;bb++){
+                    if(!_file_download(url_list->v[bb],cache_dir)){
+                        log_erro("erro->abort install %s, download failed",tname);
+                        cache_init_file.free(&cache_init_file); free(extra_dir);
+                        return vpkg_retvalu;
+                    }
+                }
+                list cache_over_file, tmpd2, download_file_list;
+                _func_aux.get_file_and_dir(cache_dir,&cache_over_file,&tmpd2); tmpd2.free(&tmpd2);
+                _func_aux.get_differ_item(&cache_init_file,&cache_over_file,&download_file_list);
+                list pack_file=list_new(), move_file=list_new();
+                list*defext=vpkg_zip_ext.at(&vpkg_zip_ext,"default");
+                for(int i=0;i<download_file_list.n;i++){
+                    char*file=_func_aux.basename(download_file_list.v[i]);
+                    bool ispack=false;
+                    for(int e=0;e<defext->n;e++) if(_func_aux.endswith(file,defext->v[e])){ ispack=true; break; }
+                    if(!ispack && _func_aux.is_volume(file)) ispack=true;
+                    if(ispack) pack_file.append(&pack_file,download_file_list.v[i]);
+                    else       move_file.append(&move_file,download_file_list.v[i]);
+                    free(file);
+                }
+                list done=list_new();
+                for(int i=0;i<pack_file.n;i++){
+                    char*vf=_func_aux.volume_first(pack_file.v[i]);
+                    char*target=vf?vf:_func_aux.strdup(pack_file.v[i]);
+                    bool dup=false;
+                    for(int k=0;k<done.n;k++) if(!strcmp(done.v[k],target)){ dup=true; break; }
+                    if(dup){ free(target); continue; }
+                    done.append(&done,target);
+                    if(!_func_aux.exists(target)){
+                        log_erro("erro->volume first part miss...>%s<",target);
+                        free(target); continue;
+                    }
+                    if(!_func_aux.clean_dir(extra_dir)){
+                        log_erro("erro->extra_dir not clean, skip unzip...>%s<",target);
+                        free(target); continue;
+                    }
+                    _file_unzip(target,extra_dir);
+                    char*unpack_dir=_func_aux.get_stop_dir(extra_dir);
+                    _func_aux.copytree(unpack_dir,install_dir);
+                    free(unpack_dir); free(target);
+                }
+                done.free(&done);
+                for(int i=0;i<move_file.n;i++){
+                    char*file=_func_aux.basename(move_file.v[i]);
+                    char*nf=_func_aux.join(install_dir,file);
+                    _func_aux.rename(move_file.v[i],nf);
+                    free(nf); free(file);
+                }
+                pack_file.free(&pack_file); move_file.free(&move_file);
+                download_file_list.free(&download_file_list); cache_over_file.free(&cache_over_file);
+            }
+            cache_init_file.free(&cache_init_file); free(extra_dir);
+            return vpkg_retvalu;
+        }
+        const char *unique_handle(const char*tname){
+            if(!strcmp(tname,"pixi")){
+                log_info("info->install DLC(init home) for...>pixi<");
+                tool_node*t=vpkg_tool.at(&vpkg_tool,"pixi");
+                char*cmd[4]={t->symbol_excu,(char*)"init",t->local_path,NULL};
+                _system_run_cmd(cmd);
+                script_node*s=vpkg_script.append(&vpkg_script,"prefix");
+                _func_aux.setstr(&s->platform,"x64-win");
+                _func_aux.setstr(&s->version,"1.0");
+                _func_aux.setstr(&s->website,"void");
+                char*lp=_func_aux.join(vpkg_root_script,"prefix.bat");
+                _func_aux.setstr(&s->local_path,lp); free(lp);
+                strbuf c; sb_init(&c);
+                sb_addf(&c,"@echo off\ncall %s shell --manifest-path %s/pixi.toml",t->symbol_excu,t->local_path);
+                _func_aux.setstr(&s->content,c.s); sb_free(&c);
+                s->install_statu=false;
+                _install_script("prefix");
+            }
+            if(!strcmp(tname,"python")){
+                log_info("info->install DLC(pip) for...>python<");
+                tool_node*t=vpkg_tool.at(&vpkg_tool,tname);
+                const char*path_install=t->install.n?t->install.v[0].key:"";
+                char*file_pth=_func_aux.strdup(""), *file_pip=_func_aux.strdup(""), *file_py=_func_aux.strdup("");
+                list fs, ds; _func_aux.get_file_and_dir(path_install,&fs,&ds); ds.free(&ds);
+                for(int i=0;i<fs.n;i++){
+                    if(_func_aux.endswith(fs.v[i],"._pth"))      _func_aux.setstr(&file_pth,fs.v[i]);
+                    if(_func_aux.endswith(fs.v[i],"get-pip.py")) _func_aux.setstr(&file_pip,fs.v[i]);
+                    if(_func_aux.endswith(fs.v[i],"python.exe")) _func_aux.setstr(&file_py,fs.v[i]);
+                }
+                fs.free(&fs);
+                if(*file_pth){
+                    char*txt=_func_aux.read(file_pth);
+                    if(txt){ char*nc=_func_aux.replace(txt,"#import site","import site"); _func_aux.write(file_pth,nc); free(nc); free(txt); }
+                }
+                if(*file_pth&&*file_pip&&*file_py){ char*cmd[3]={file_py,file_pip,NULL}; _system_run_cmd(cmd); }
+                free(file_pth); free(file_pip); free(file_py);
+            }
+            if(!strcmp(tname,"rust")){
+                log_info("info->install DLC for...>rust<");
+                tool_node*t=vpkg_tool.at(&vpkg_tool,"rust");
+                const char*ru=_func_aux.kv_first(&t->env_arg,"rustup_home");
+                const char*ca=_func_aux.kv_first(&t->env_arg,"cargo_home");
+                if(vpkg_os_win){
+                    if(*ru) _putenv_s("rustup_home",ru);
+                    if(*ca) _putenv_s("cargo_home",ca);
+                } else {
+                    if(*ru) setenv("rustup_home",ru,1);
+                    if(*ca) setenv("cargo_home",ca,1);
+                }
+                char*cmd[2]={t->symbol_excu,NULL};
+                _system_run_cmd(cmd);
+            }
+            if(!strcmp(tname,"lua")){
+                log_info("info->install DLC(luarocks config.lua) for...>lua<");
+                const char*lua_ver="5.5.0";
+                tool_node*t=vpkg_tool.at(&vpkg_tool,"lua");
+                char*lua_root=t->local_path;
+                char*lua_include=_func_aux.join(lua_root,"include");
+                char*lua_excu_copy=_func_aux.join(lua_root,"lua.exe");
+                if(!_func_aux.exists(lua_excu_copy)) _func_aux.copyfile(t->symbol_excu,lua_excu_copy);
+                tool_node*mg=vpkg_tool.at(&vpkg_tool,"mingw-lite");
+                if(!mg){
+                    log_erro("erro->mingw-lite not found in repo, cannot configure luarocks!!!");
+                    free(lua_include); free(lua_excu_copy); return vpkg_retvalu;
+                }
+                char*mingw_root=mg->local_path;
+                bool mingw_statu=mg->install_statu;
+                char*mingw_to_lua=_func_aux.join(lua_root,"mingw-lite");
+                strbuf cfg; sb_init(&cfg);
+                sb_addf(&cfg,"lua_version = \"%s\"\n",lua_ver);
+                sb_add(&cfg,"rocks_trees = {\n");
+                sb_addf(&cfg,"\t{name = \"user\",root = \"%s\",},\n",lua_root);
+                sb_add(&cfg,"}\n");
+                sb_add(&cfg,"variables = {\n");
+                sb_addf(&cfg,"\tCC = \"%s/bin/gcc.exe\",\n",mingw_to_lua);
+                sb_addf(&cfg,"\tCXX = \"%s/bin/g++.exe\",\n",mingw_to_lua);
+                sb_addf(&cfg,"\tLD = \"%s/bin/gcc.exe\",\n",mingw_to_lua);
+                sb_addf(&cfg,"\tAR = \"%s/bin/ar.exe\",\n",mingw_to_lua);
+                sb_addf(&cfg,"\tLUA = \"%s\",\n",lua_excu_copy);
+                sb_addf(&cfg,"\tLUA_BINDIR = \"%s\",\n",lua_root);
+                sb_addf(&cfg,"\tLUA_INCDIR = \"%s\",\n",lua_include);
+                sb_addf(&cfg,"\tLUA_LIBDIR = \"%s\",\n",lua_root);
+                sb_addf(&cfg,"\tLUA_VERSION = \"%s\",\n",lua_ver);
+                sb_add(&cfg,"\tLINKFLAGS = \"-shared\",\n}");
+                script_node*s=vpkg_script.append(&vpkg_script,"luarocks_config");
+                _func_aux.setstr(&s->platform,"x64-win");
+                _func_aux.setstr(&s->version,"v1.0");
+                _func_aux.setstr(&s->website,"void");
+                char*lp=_func_aux.join(lua_root,"config.lua");
+                _func_aux.setstr(&s->local_path,lp); free(lp);
+                _func_aux.setstr(&s->content,cfg.s); sb_free(&cfg);
+                s->install_statu=false;
+                _install_script("luarocks_config");
+                if(!mingw_statu){
+                    _install_sftw("mingw-lite");
+                    mg=vpkg_tool.at(&vpkg_tool,"mingw-lite");
+                    if(mg&&_func_aux.exists(mg->local_path)&&!_func_aux.exists(mingw_to_lua))
+                        _func_aux.rename(mg->local_path,mingw_to_lua);
+                } else if(_func_aux.exists(mingw_root)&&!_func_aux.exists(mingw_to_lua)){
+                    _func_aux.copytree(mingw_root,mingw_to_lua);
+                }
+                free(lua_include); free(lua_excu_copy); free(mingw_to_lua);
+            }
+            if(!strcmp(tname,"vcpkg")){
+                log_info("info->install DLC(vcpkg.exe) for...>vcpkg<");
+                tool_node*t=vpkg_tool.at(&vpkg_tool,"vcpkg");
+                char*bat=_func_aux.join(t->local_path,"bootstrap-vcpkg.bat");
+                char*cmd[4];
+                if(vpkg_os_win){ cmd[0]=(char*)"cmd"; cmd[1]=(char*)"/c"; cmd[2]=bat; cmd[3]=NULL; }
+                else { cmd[0]=bat; cmd[1]=NULL; }
+                _system_run_cmd(cmd); free(bat);
+            }
+            if(!strcmp(tname,"msvc_kit")){
+                log_info("info->install DLC(msvc_kit) for...>msvc_kit<");
+                tool_node*t=vpkg_tool.at(&vpkg_tool,"msvc_kit");
+                char*cp=_func_aux.join(t->local_path,"msvc_kit.exe");
+                if(!_func_aux.exists(cp)) _func_aux.copyfile(t->symbol_excu,cp);
+                char*cmd[8]={cp,(char*)"bundle",(char*)"--accept-license",
+                             (char*)"--arch",(char*)"x64",(char*)"--output",t->local_path,NULL};
+                _system_run_cmd(cmd); free(cp);
+            }
+            if(!strcmp(tname,"msvc_delphier")||!strcmp(tname,"msvc_chnlm")){
+                log_info("info->install DLC(msvc_kit) for...>%s<",tname);
+                tool_node*t=vpkg_tool.at(&vpkg_tool,tname);
+                char*cp=_func_aux.join(t->local_path,"msvc_env.bat");
+                if(!_func_aux.exists(cp)) _func_aux.copyfile(t->symbol_excu,cp);
+                free(cp);
+            }
+            return vpkg_retvalu;
+        }
+        const char *_run(const char*tname){
+            log_info("info->cheak the repo for aim sftw...");
+            if(!tname||!*tname||!strcmp(tname,vpkg_retvalu)){
+                log_erro("erro->command \"install\" argu is empty..."); return vpkg_retvalu;
+            }
+            tool_node*t=vpkg_tool.at(&vpkg_tool,tname);
+            if(!t){ log_erro("erro->platform...>%s<...the repo not contain...>%s<",
+                             vpkg_info.get(&vpkg_info,"platform"),tname); return vpkg_retvalu; }
+            log_info("info->check the basic sftw...");
+            if(!_check_basic_sftw_statu()){
+                strbuf j; sb_init(&j); sb_add(&j,"[");
+                for(int i=0;i<vpkg_tool_basic.n;i++){ if(i) sb_add(&j,", "); sb_add(&j,vpkg_tool_basic.v[i]); }
+                sb_add(&j,"]");
+                log_erro("erro->lack of basic sftw...>%s<",j.s); sb_free(&j);
+                return vpkg_retvalu;
+            }
+            if(t->install_statu){ log_info("info->the sftw >%s< already install!!!",tname); return vpkg_retvalu; }
+            _install_sftw(tname);
+            unique_handle(tname);
+            t=vpkg_tool.at(&vpkg_tool,tname);
+            if(!t||!_func_aux.exists(t->symbol_excu)){ log_erro("erro->install faild...>%s<",tname); return vpkg_retvalu; }
+            if(!strcmp(tname,"pixi")){
+                script_node*ps=vpkg_script.at(&vpkg_script,"prefix");
+                if(!ps||!_func_aux.exists(ps->local_path)){
+                    log_erro("erro->install faild(prefix script)...>%s<",tname); return vpkg_retvalu;
+                }
+                ps->install_statu=true;
+            }
+            t->install_statu=true;
+            log_info("info->install success...>%s<",tname);
+            return vpkg_retvalu;
+        }
+        _run(tool_name);
+        return vpkg_retvalu;
     }
-    if (!_install_sftw(tool_name)) {
-        log_erro(xfmt("erro->install faild...>%s<", tool_name));
-        return;
+    const char *_cmd_remove(const char*tool_name){
+        const char *unique_handle(const char*tname){
+            if(!strcmp(tname,"pixi")){
+                script_node*s=vpkg_script.at(&vpkg_script,"prefix");
+                if(s){
+                    if(_func_aux.exists(s->local_path)) _func_aux.remove(s->local_path);
+                    s->install_statu=false;
+                }
+            }
+            return vpkg_retvalu;
+        }
+        if(_func_aux.list_has(&vpkg_tool_basic,tool_name)){
+            log_erro("erro->can not remove the basic sftw...>%s<",tool_name); return vpkg_retvalu;
+        }
+        tool_node*t=vpkg_tool.at(&vpkg_tool,tool_name);
+        if(!t){ log_erro("erro->repo not exist...>%s<",tool_name); return vpkg_retvalu; }
+        if(!t->install_statu){ log_erro("erro->not install the sftw...>%s<",tool_name); return vpkg_retvalu; }
+        char*install_path=_func_aux.strdup(t->local_path);
+        char*father=_func_aux.dirname(install_path);
+        _func_aux.rmtree(install_path);
+        if(_func_aux.exists(father)){
+            list nm=list_new(); _func_aux.listdir(father,&nm);
+            if(nm.n==0) _func_aux.rmtree(father);
+            nm.free(&nm);
+        }
+        unique_handle(tool_name);
+        t=vpkg_tool.at(&vpkg_tool,tool_name);
+        if(t) t->install_statu=false;
+        log_warn("warn->success remove sftw...>%s<",tool_name);
+        free(install_path); free(father);
+        return vpkg_retvalu;
     }
-    _unique_handle(tool_name);
-    if (!path_exists(_getstr(t, "symbol_excu"))) {
-        log_erro(xfmt("erro->install faild...>%s<", tool_name));
-        return;
+    bool _cmd_excu(list*cmd_valu){
+        if(!cmd_valu->n){ log_erro("erro->command \"excu\" argument is empty..."); return false; }
+        const char*tool_name=cmd_valu->v[0];
+        char**cmd=(char**)malloc((size_t)(cmd_valu->n+4)*sizeof(char*));
+        int cn=0;
+        tool_node*t=vpkg_tool.at(&vpkg_tool,tool_name);
+        script_node*s=vpkg_script.at(&vpkg_script,tool_name);
+        if(t){
+            cmd[cn++]=t->symbol_excu;
+            for(int i=1;i<cmd_valu->n;i++) cmd[cn++]=cmd_valu->v[i];
+        } else if(s){
+            if(vpkg_os_win){ cmd[cn++]=(char*)"cmd"; cmd[cn++]=(char*)"/k"; }
+            else cmd[cn++]=(char*)"sh";
+            cmd[cn++]=s->local_path;
+            for(int i=1;i<cmd_valu->n;i++) cmd[cn++]=cmd_valu->v[i];
+        } else {
+            log_erro("erro->platform...>%s<...repo not exist...>%s<",
+                     vpkg_info.get(&vpkg_info,"platform"),tool_name);
+            free(cmd); return false;
+        }
+        cmd[cn]=NULL;
+        strbuf j; sb_init(&j);
+        for(int i=0;cmd[i];i++){ if(i) sb_add(&j," "); sb_add(&j,cmd[i]); }
+        log_info("info->running command...\n\t%s",j.s); sb_free(&j);
+        int rc=_func_aux.run(cmd,NULL);
+        if(rc!=0) log_erro("erro->running command...erro exit!!!");
+        free(cmd);
+        return rc==0;
     }
-    log_info(xfmt("info->install success...>%s<", tool_name));
-}
-static void _cmd_remove(const char *tool_name) {
-    if (str_list_find(vpkg_sftw_tool_basic, tool_name)) {
-        log_erro(xfmt("erro->can not remove the basic sftw...>%s<", tool_name));
-        return;
+    const char *_cmd_gen_conf(list*cmd_valu){
+        (void)cmd_valu;
+        char*out=_func_aux.join(vpkg_root,"vpkg_tmp.txt");
+        _func_aux.write(out,vpkg_conf_default);
+        log_warn("warn->export conf to...>%s<",out);
+        free(out);
+        return vpkg_retvalu;
     }
-    kv_map *tools = _getdict(vpkg_sftw, "tool");
-    kv_map *t = _getdict(tools, tool_name);
-    if (!t) { log_erro(xfmt("erro->repo not exist...>%s<", tool_name)); return; }
-    if (!_getbool(t, "install_statu")) { log_erro(xfmt("erro->not install the sftw...>%s<", tool_name)); return; }
-    const char *install_path = _getstr(t, "local_path");
-    char *father = path_dir(install_path);
-    rmtree_rec(install_path);
-    if (path_exists(father)) {
-        str_list *files = str_list_new(), *dirs = str_list_new();
-        scandir_paths(father, files, dirs);
-        if (str_list_size(files) == 0 && str_list_size(dirs) == 0) rmtree_rec(father);
-        str_list_free(files); str_list_free(dirs);
-    }
-    free(father);
-    log_warn(xfmt("warn->success remove sftw...>%s<", tool_name));
-}
-static int _cmd_excu(int argc, char **argv) {
-    if (argc < 1) { log_erro("erro->command “excu” argument is empty..."); return 0; }
-    const char *tool_name = argv[0];
-    kv_map *tools = _getdict(vpkg_sftw, "tool");
-    kv_map *scripts = _getdict(vpkg_sftw, "script");
-    kv_map *entry = _getdict(tools, tool_name);
-    if (entry) {
-        char *cmd = xfmt("\"%s\"", _getstr(entry, "symbol_excu"));
-        for (int i = 1; i < argc; i++) { char *nx = xfmt("%s \"%s\"", cmd, argv[i]); free(cmd); cmd = nx; }
-        log_info(xfmt("info->running command...\n\t%s", cmd));
-        int rc = system(cmd); free(cmd);
-        if (rc != 0) log_erro("erro->running command...erro exit!!!");
-        return rc == 0;
-    }
-    kv_map *script = _getdict(scripts, tool_name);
-    if (script) {
-        char *sp = path_join(_getstr(script, "local_path"), _getstr(script, "name"));
-        char *cmd = xfmt("cmd /c \"%s\"", sp);
-        for (int i = 1; i < argc; i++) { char *nx = xfmt("%s \"%s\"", cmd, argv[i]); free(cmd); cmd = nx; }
-        log_info(xfmt("info->running command...\n\t%s", cmd));
-        int rc = system(cmd); free(cmd); free(sp);
-        if (rc != 0) log_erro("erro->running command...erro exit!!!");
-        return rc == 0;
-    }
-    log_erro(xfmt("erro->platform...>%s<...repo not exist...>%s<", _getstr(vpkg_info, "platform"), tool_name));
-    return 0;
-}
-static void extra_command(int argc, char **argv) {
-    const char *cmd_type = vpkg_placeHolder;
-    int cmd_valu_start = 2;
-    if (argc >= 2) cmd_type = argv[1];
+
+    const char*cmd_type; list cmd_valu;
+    _get_cli_arg(&cmd_type,&cmd_valu);
     {
-        size_t total = 1;
-        for (int i = 2; i < argc; i++) total += strlen(argv[i]) + 3;
-        char *buf = (char *)calloc(1, total);
-        strcat(buf, "[");
-        for (int i = 2; i < argc; i++) { if (i > 2) strcat(buf, ", "); strcat(buf, "'"); strcat(buf, argv[i]); strcat(buf, "'"); }
-        strcat(buf, "]");
-        log_warn(xfmt("warn->func extra_command: %s...%s", cmd_type, buf));
-        free(buf);
+        strbuf j; sb_init(&j); sb_add(&j,"[");
+        for(int i=0;i<cmd_valu.n;i++){ if(i) sb_add(&j,", "); sb_addf(&j,"'%s'",cmd_valu.v[i]); }
+        sb_add(&j,"]");
+        log_warn("warn->func extra_command: %s...%s",cmd_type,j.s); sb_free(&j);
     }
-    if (!str_list_find(vpkg_cmd, cmd_type)) { log_erro(xfmt("erro->vpkg not support command...>%s<", cmd_type)); return; }
-    if (!strcmp(cmd_type, "help")) _cmd_help();
-    else if (!strcmp(cmd_type, "list")) _cmd_list();
-    else if (!strcmp(cmd_type, "install")) _cmd_install(argc > cmd_valu_start ? argv[cmd_valu_start] : vpkg_placeHolder);
-    else if (!strcmp(cmd_type, "remove"))  _cmd_remove(argc > cmd_valu_start ? argv[cmd_valu_start] : vpkg_placeHolder);
-    else if (!strcmp(cmd_type, "shell"))   _cmd_shell();
-    else if (!strcmp(cmd_type, "excu"))    _cmd_excu(argc - cmd_valu_start, argv + cmd_valu_start);
+    if(!_func_aux.list_has(&vpkg_cmd,cmd_type)){
+        log_erro("erro->vpkg not support command...>%s<",cmd_type);
+        cmd_valu.free(&cmd_valu); return vpkg_retvalu;
+    }
+    const char*first=cmd_valu.n?cmd_valu.v[0]:vpkg_retvalu;
+    if(!strcmp(cmd_type,"help"))         _cmd_help(&cmd_valu);
+    if(!strcmp(cmd_type,"list"))         _cmd_list(&cmd_valu);
+    if(!strcmp(cmd_type,"install"))      _cmd_install(first);
+    if(!strcmp(cmd_type,"remove"))       _cmd_remove(first);
+    if(!strcmp(cmd_type,"shell"))        _cmd_shell(&cmd_valu);
+    if(!strcmp(cmd_type,"excu"))         _cmd_excu(&cmd_valu);
+    if(!strcmp(cmd_type,"gen_conf"))     _cmd_gen_conf(&cmd_valu);
+    if(!strcmp(cmd_type,"clean_cache"))  _cmd_clean_cache(&cmd_valu);
+    if(!strcmp(cmd_type,"clean_script")) _cmd_clean_script(&cmd_valu);
+    if(!strcmp(cmd_type,"clean"))        _cmd_clean(&cmd_valu);
+    cmd_valu.free(&cmd_valu);
+    return vpkg_retvalu;
 }
 
-int main(int argc, char **argv) {
+/* =====================================================================
+ * main
+ * ===================================================================== */
+int main(int argc,char **argv){
     init_program();
-    log_info(xfmt("info->vpkg local_path...>%s<", vpkg_root));
-    log_info(xfmt("info->vpkg config_file path...>%s<", vpkg_config_file));
-    log_info(xfmt("info->vpkg config_file exist...>%s<", path_exists(vpkg_config_file) ? "True" : "False"));
+    log_info("info->vpkg local_path...>%s<",vpkg_root);
+    log_info("info->vpkg config_file path...>%s<",vpkg_conf_path);
+    log_info("info->vpkg config_file exist...>%s<",_func_aux.exists(vpkg_conf_path)?"True":"False");
     extra_config();
-    {
-        size_t w = 0;
-        for (kv_node *n = vpkg_info->head; n; n = n->next) if (strlen(n->key) > w) w = strlen(n->key);
-        log_info("info->vpkg_info:");
-        for (kv_node *n = vpkg_info->head; n; n = n->next) {
-            if (n->val.type == VAL_STR)  log_info(xfmt("    %-*s -> %s", (int)w, n->key, n->val.as.str));
-            else if (n->val.type == VAL_BOOL) log_info(xfmt("    %-*s -> %s", (int)w, n->key, n->val.as.bool_val ? "True" : "False"));
-        }
-    }
-    extra_command(argc, argv);
+    log_info("info->vpkg_info:");
+    vpkg_info.print(&vpkg_info);
+    extra_command(argc,argv);
     return 0;
 }

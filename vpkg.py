@@ -1,3 +1,5 @@
+# lastEdit=>2026.11.25-22:28
+# lastEdit=>2026.11.18-23:27
 # lastEdit=>2026.11.17-22:00
 # lastEdit=>2026.11.06-20:10
 # lastEdit=>2026.04.16-22:38-2026.11.03-23:50
@@ -44,6 +46,7 @@ vpkg_conf = str()                   # 05配置文件解析出的配置
 
 # 05软件内置默认配置
 vpkg_conf_default = """
+# lastEdit=>2026.11.25-21:23
 # lastEdit=>2026.11.16-20:54
 # lastEdit=>2026.11.12-20:05
 # creat:2026.02.01
@@ -56,7 +59,8 @@ info->vpkg
     autor: vgtxc
     publish: None
     description: A lightWight sftw manager!!!
-    proxy: False
+    switch_proxy: False
+    switch_downTool: wget
 over->vpkg
 # 基础软件: a7z
 info->tool
@@ -608,6 +612,21 @@ info->tool
         path=<local_path>
     over->env_arg
 over->tool
+# 工具软件: 代理工具, Hiddify
+info->tool
+    platform: x64-win
+    name: Hiddify
+    version: v.last
+    website: https://github.com/hiddify/hiddify-app
+    local_path: {vpkg_tool}/<name>/<version>
+    symbol_excu: <local_path>/Hiddify.exe
+    init->install
+        <local_path>=https://github.com/hiddify/hiddify-app/releases/lastest/download/Hiddify-Windows-Portable-x64.zip
+    over->install
+    init->env_arg
+        path=<local_path>
+    over->env_arg
+over->tool
 # 工具软件: 代理工具, FlClash
 info->tool
     platform: x64-win
@@ -633,6 +652,21 @@ info->tool
     symbol_excu: <local_path>/v2rayN.exe
     init->install
         <local_path>=https://github.com/2dust/v2rayN/releases/download/7.25.6/v2rayN-windows-64.zip
+    over->install
+    init->env_arg
+        path=<local_path>
+    over->env_arg
+over->tool
+# 工具软件: 反编译工具, cheat_engine
+info->tool
+    platform: x64-win
+    name: cheat_engine
+    version: v7.7.0
+    website: https://www.cheatengine.org
+    local_path: {vpkg_tool}/<name>/<version>
+    symbol_excu: <local_path>/cheatEngine.exe
+    init->install
+        <local_path>=void
     over->install
     init->env_arg
         path=<local_path>
@@ -715,7 +749,7 @@ def init_program() -> str:
     vpkg_root_cache = "{vpkg_root_system}/cache"
     vpkg_root_extra = "{vpkg_root_system}/cache/extra_dir"
     # vpkg_info
-    vpkg_info_kwOrder = ["platform", "name", "version", "website", "autor", "publish", "description", "proxy"]
+    vpkg_info_kwOrder = ["platform", "name", "version", "website", "autor", "publish", "description", "switch_proxy","switch_downTool"]
     vpkg_infoFmt = {
         "platform": "x64-win",
         "name": "vpkg",
@@ -724,7 +758,8 @@ def init_program() -> str:
         "autor": "vgtxc",
         "publish": "20261112",
         "description": "A lightWight portable software package manager!!!",
-        "proxy": False,
+        "switch_proxy": False,
+        "switch_downTool": "wget",
     }
     vpkg_info = dict(vpkg_infoFmt)   # ★ 关键：用默认值填充，避免配置文件缺失时 KeyError
     # vpkg_tool
@@ -841,10 +876,13 @@ def extra_config() -> str:
                 for key in vpkg_info_kwOrder:
                     if key not in kv:
                         continue
-                    if key == "proxy":
-                        vpkg_info[key] = kv[key] == "True"
-                    else:
+                    if key == "switch_proxy":
+                        vpkg_info[key] = (kv[key] == "True")
+                        continue
+                    if key == "switch_downTool":
                         vpkg_info[key] = kv[key]
+                        continue
+                    vpkg_info[key] = kv[key]
                 continue
             # ---------- info->tool ----------
             if head == "info->tool" and tail == "over->tool":
@@ -1074,20 +1112,22 @@ def extra_command() -> str:
 
     def _file_download(file_url: str, out_dir: str) -> bool:
         real_url = file_url
-        if vpkg_info["proxy"]:
+        if vpkg_info["switch_proxy"]:
             for prefix, xget in vpkg_download_proxy.items():
                 if prefix in real_url:
                     real_url = real_url.replace(prefix, xget)
+        select_downTool = vpkg_info["switch_downTool"]
+        cmd = list()
         aria2_statu = vpkg_tool["aria2"]["install_statu"]
         aria2_excu = vpkg_tool["aria2"]["symbol_excu"]
         wget_statu = vpkg_tool["wget"]["install_statu"]
         wget_excu = vpkg_tool["wget"]["symbol_excu"]
-        if aria2_statu:
-            cmd = [aria2_excu, real_url, f"--dir={out_dir}", "--allow-overwrite=true",
-                   "--max-connection-per-server=16", "--min-split-size=1M"]
-        elif wget_statu:
+        if aria2_statu and select_downTool=="aria2":
+            # cmd = [aria2_excu, real_url, f"--dir={out_dir}", "--allow-overwrite=true","--max-connection-per-server=16", "--min-split-size=1M"]
+            cmd = [aria2_excu, real_url, f"--dir={out_dir}", "--allow-overwrite=true","--max-connection-per-server=16"]
+        if wget_statu and select_downTool=="wget":
             cmd = [wget_excu, "-P", out_dir, real_url]
-        else:
+        if len(cmd)==0:
             log_erro("erro->no download tool (aria2 or wget)...")
             return False
         log_info(f"info->running command...\n\t{' '.join(cmd)}")
@@ -1162,7 +1202,7 @@ def extra_command() -> str:
             sys.exit(0)
         return vpkg_retvalu
 
-    def _cmd_install(cmd_valu: str) -> str:
+    def _cmd_install(tool_name: str) -> str:
         def _get_file_and_dir(aim_path: str) -> tuple:
             file_list, dir_list = [], []
             for idx in os.scandir(aim_path):
@@ -1359,11 +1399,10 @@ def extra_command() -> str:
             log_info(f"info->install success...>{tool_name}<")
             return vpkg_retvalu
 
-        _run(cmd_valu)
+        _run(tool_name)
         return vpkg_retvalu
 
-    def _cmd_remove(cmd_valu: str) -> str:
-        tool_name = cmd_valu
+    def _cmd_remove(tool_name: str) -> str:
         if tool_name in vpkg_tool_basic:
             log_erro(f"erro->can not remove the basic sftw...>{tool_name}<")
             return vpkg_retvalu
@@ -1378,6 +1417,7 @@ def extra_command() -> str:
         shutil.rmtree(install_path)
         if os.path.exists(install_path_father) and len(os.listdir(install_path_father)) == 0:
             shutil.rmtree(install_path_father)
+        # 特殊处理
         if tool_name == "pixi" and "prefix" in vpkg_script:
             prefix_path = vpkg_script["prefix"]["local_path"]
             if os.path.exists(prefix_path):
