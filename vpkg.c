@@ -2703,8 +2703,8 @@ int main(int argc,char **argv){
     log_info("info->vpkg config_file path...>%s<",vpkg_conf_path);
     log_info("info->vpkg config_file exist...>%s<",_func_aux.exists(vpkg_conf_path)?"True":"False");
     extra_config();
-    log_info("info->vpkg_info:");
-    vpkg_info.print(&vpkg_info);
+    // log_info("info->vpkg_info:");
+    // vpkg_info.print(&vpkg_info);
     extra_command(argc,argv);
     return 0;
 }

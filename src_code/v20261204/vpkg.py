@@ -1,3 +1,4 @@
+# lastEdit=>2026.12.04-21:20
 # lastEdit=>2026.11.25-22:28
 # lastEdit=>2026.11.18-23:27
 # lastEdit=>2026.11.17-22:00
@@ -1477,11 +1478,11 @@ def main() -> str:
     log_info(f"info->vpkg config_file path...>{vpkg_conf_path}<")
     log_info(f"info->vpkg config_file exist...>{os.path.exists(vpkg_conf_path)}<")
     extra_config()
-    _info_width = max(len(k) for k in vpkg_info.keys())
-    _info_rows = ["info->vpkg_info:"]
-    for _k, _v in vpkg_info.items():
-        _info_rows.append("    {key:<{width}} -> {val}".format(key=_k, width=_info_width, val=_v))
-    log_info("\n".join(_info_rows))
+    # _info_width = max(len(k) for k in vpkg_info.keys())
+    # _info_rows = ["info->vpkg_info:"]
+    # for _k, _v in vpkg_info.items():
+    #     _info_rows.append("    {key:<{width}} -> {val}".format(key=_k, width=_info_width, val=_v))
+    # log_info("\n".join(_info_rows))
     extra_command()
     return vpkg_retvalu
 
