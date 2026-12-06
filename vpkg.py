@@ -1,24 +1,443 @@
-# lastEdit=>2026.12.04-21:20
-# lastEdit=>2026.11.25-22:28
-# lastEdit=>2026.11.18-23:27
-# lastEdit=>2026.11.17-22:00
-# lastEdit=>2026.11.06-20:10
-# lastEdit=>2026.04.16-22:38-2026.11.03-23:50
-# creat:2026.04.16
-# aut: vgtxc
-# ver: src#20260428
-# ver: 20261102
-# ver: 20261106
 """
-    bug->...待测试
+//lastEdit=>2026.12.06-14:57
+//lastEdit=>2026.12.05-18:24
+//lastEdit=>2026.12.04-21:20
+//lastEdit=>2026.11.25-22:28
+creat:2026.04.16
+aut: vgtxc
+ver: src#20260428
+ver: 20261102
+ver: 20261106
+ver: 20261206
 """
-
 import os
 import sys
 import re
+import time
 import shutil
 import subprocess
 from rich import print
+
+
+# ================= 辅助函数统一封装(_func_aux) =================
+class _FuncAux:
+    """低级辅助函数统一封装: 字符串/列表/路径/类型判断/文件读写/目录/配置块/系统调用。使用方式: _func_aux.xxx()"""
+
+    # ---------- 日志 ----------
+    @staticmethod
+    def log_info(msg):
+        print(f"[green]{msg}[/green]")
+
+    @staticmethod
+    def log_warn(msg):
+        print(f"[blue]{msg}[/blue]")
+
+    @staticmethod
+    def log_erro(msg):
+        print(f"[red]{msg}[/red]")
+
+    # ---------- 类型判断 ----------
+    @staticmethod
+    def is_str(value) -> bool:
+        return isinstance(value, str)
+
+    @staticmethod
+    def is_list(value) -> bool:
+        return isinstance(value, list)
+
+    @staticmethod
+    def is_tuple(value) -> bool:
+        return isinstance(value, tuple)
+
+    @staticmethod
+    def is_dict(value) -> bool:
+        return isinstance(value, dict)
+
+    @staticmethod
+    def is_bool_text(value: str) -> bool:
+        return value in ("True", "False")
+
+    @staticmethod
+    def to_bool(value: str) -> bool:
+        return value == "True"
+
+    # ---------- 字符串处理 ----------
+    @staticmethod
+    def strip(text: str) -> str:
+        return text.strip()
+
+    @staticmethod
+    def replace(text: str, old: str, new: str) -> str:
+        return text.replace(old, new)
+
+    @staticmethod
+    def split_lines(text: str) -> list:
+        return text.split("\n")
+
+    @staticmethod
+    def join_lines(lines: list) -> str:
+        return "\n".join(lines)
+
+    @staticmethod
+    def remove_comment(text: str) -> str:
+        # vpkg.cnf规范: 只允许“#”单行注释; 此处兼容去除行尾注释
+        return re.sub(r"#.*$", "", text, flags=re.MULTILINE)
+
+    @staticmethod
+    def nonempty_lines(text: str) -> list:
+        return [ln for ln in _func_aux.split_lines(text) if ln.strip()]
+
+    @staticmethod
+    def partition(text: str, sep: str) -> tuple:
+        return text.partition(sep)
+
+    @staticmethod
+    def startswith(text: str, prefix: str) -> bool:
+        return text.startswith(prefix)
+
+    @staticmethod
+    def endswith(text: str, suffix) -> bool:
+        return text.endswith(suffix)
+
+    @staticmethod
+    def parse_kv_args(args: list) -> dict:
+        # 解析 conf 命令参数: key=value
+        result = {}
+        for item in args:
+            if "=" not in item:
+                _func_aux.log_erro(f"erro->conf argument must be key=value...>{item}<")
+                continue
+            k, _, v = item.partition("=")
+            k, v = k.strip(), v.strip()
+            if not k:
+                _func_aux.log_erro(f"erro->conf argument key empty...>{item}<")
+                continue
+            result[k] = v
+        return result
+
+    # ---------- 列表处理 ----------
+    @staticmethod
+    def list_append(target: list, value):
+        target.append(value)
+        return target
+
+    @staticmethod
+    def list_extend(target: list, values):
+        target.extend(values)
+        return target
+
+    @staticmethod
+    def list_contains(target: list, value) -> bool:
+        return value in target
+
+    @staticmethod
+    def list_differ(listA: list, listB: list) -> list:
+        return [item for item in listB if item not in listA]
+
+    @staticmethod
+    def first_or_empty(args: list, default_value):
+        return args[0] if args else default_value
+
+    # ---------- 路径处理 ----------
+    @staticmethod
+    def path_norm(path: str) -> str:
+        return path.replace("\\", "/")
+
+    @staticmethod
+    def path_join(*parts) -> str:
+        return _func_aux.path_norm(os.path.join(*parts))
+
+    @staticmethod
+    def path_dir(path: str) -> str:
+        return _func_aux.path_norm(os.path.dirname(path))
+
+    @staticmethod
+    def path_base(path: str) -> str:
+        return os.path.basename(path)
+
+    @staticmethod
+    def path_split(path: str) -> tuple:
+        return os.path.split(path)
+
+    @staticmethod
+    def path_abs(path: str) -> str:
+        return _func_aux.path_norm(os.path.abspath(path))
+
+    @staticmethod
+    def exists(path: str) -> bool:
+        return os.path.exists(path)
+
+    @staticmethod
+    def is_file(path: str) -> bool:
+        return os.path.isfile(path)
+
+    @staticmethod
+    def is_dir(path: str) -> bool:
+        return os.path.isdir(path)
+
+    # ---------- 目录处理 ----------
+    @staticmethod
+    def mkdir(path: str):
+        if not os.path.exists(path):
+            os.mkdir(path)
+            _func_aux.log_warn(f"info->creat dir...>{path}<")
+
+    @staticmethod
+    def makedirs(path: str):
+        os.makedirs(path, exist_ok=True)
+
+    @staticmethod
+    def clean_dir(aim_path: str) -> str:
+        if not os.path.exists(aim_path):
+            _func_aux.log_warn(f"warn->not exists the dir...>{aim_path}<")
+            return vpkg_retvalu
+        shutil.rmtree(aim_path)
+        os.mkdir(aim_path)
+        _func_aux.log_warn(f"warn->clean the dir...>{aim_path}<")
+        return vpkg_retvalu
+
+    @staticmethod
+    def scandir_files_dirs(aim_path: str) -> tuple:
+        file_list, dir_list = [], []
+        for idx in os.scandir(aim_path):
+            if idx.is_file():
+                file_list.append(idx.path)
+            if idx.is_dir():
+                dir_list.append(idx.path)
+        return (file_list, dir_list)
+
+    @staticmethod
+    def get_stop_dir(aim_path: str) -> str:
+        # 解压后寻找停止目录: 当前目录只有一个子项且为目录时继续深入
+        current = aim_path
+        while True:
+            entries = [e for e in os.listdir(current) if not e.startswith(".")]
+            subdirs = [e for e in entries if os.path.isdir(os.path.join(current, e))]
+            if len(entries) != 1 or len(subdirs) != 1:
+                return current
+            current = os.path.join(current, subdirs[0])
+
+    # ---------- 时间戳(备份目录命名) ----------
+    @staticmethod
+    def timestamp() -> str:
+        return time.strftime("%Y%m%d_%H%M%S")
+
+    # ---------- 假删除目录: 重命名备份后重建空目录 ----------
+    @staticmethod
+    def fake_delete_dir(aim_path: str, suffix: str = "") -> str:
+        if not os.path.exists(aim_path):
+            _func_aux.log_warn(f"warn->not exists the dir...>{aim_path}<")
+            os.makedirs(aim_path, exist_ok=True)
+            return vpkg_retvalu
+        if not suffix:
+            suffix = _func_aux.timestamp()
+        bak_path = f"{aim_path}_bak_{suffix}"
+        # 同一秒内重复执行时避免重名冲突
+        idx = 1
+        while os.path.exists(bak_path):
+            bak_path = f"{aim_path}_bak_{suffix}_{idx}"
+            idx += 1
+        os.rename(aim_path, bak_path)
+        os.makedirs(aim_path, exist_ok=True)
+        _func_aux.log_warn(f"warn->fake delete dir...>{aim_path}<...backup to...>{bak_path}<")
+        return vpkg_retvalu
+
+    # ---------- 文件新建修改删除 ----------
+    @staticmethod
+    def read_text(path: str, default: str = "") -> str:
+        if not os.path.exists(path):
+            return default
+        with open(path, "r", encoding="utf8") as f:
+            return f.read()
+
+    @staticmethod
+    def write_text(path: str, content: str):
+        father = os.path.dirname(path)
+        if father and not os.path.exists(father):
+            os.makedirs(father, exist_ok=True)
+        with open(path, "w", encoding="utf8", newline="\n") as f:
+            f.write(content)
+
+    @staticmethod
+    def append_text(path: str, content: str):
+        father = os.path.dirname(path)
+        if father and not os.path.exists(father):
+            os.makedirs(father, exist_ok=True)
+        with open(path, "a", encoding="utf8", newline="\n") as f:
+            f.write(content)
+
+    @staticmethod
+    def remove_file(path: str):
+        if os.path.exists(path):
+            os.remove(path)
+
+    @staticmethod
+    def remove_tree(path: str):
+        if os.path.exists(path):
+            shutil.rmtree(path)
+
+    @staticmethod
+    def copy_file(src: str, dst: str):
+        shutil.copy2(src, dst)
+
+    @staticmethod
+    def copy_tree(src: str, dst: str):
+        shutil.copytree(src, dst, dirs_exist_ok=True)
+
+    @staticmethod
+    def rename(src: str, dst: str):
+        os.rename(src, dst)
+
+    # ---------- 跨条目引用解析(readme: item_type=[info,tool,script]) ----------
+    @staticmethod
+    def resolve_cross_ref(text: str) -> tuple:
+        """
+        解析跨条目引用 <item_type.item_name.keyword>, 返回 (解析后文本, 是否全部成功):
+            item_type : info   -> vpkg_info   (软件自身信息, item_name建议写vpkg, 实际忽略)
+                        tool   -> vpkg_tool   (工具条目)
+                        script -> vpkg_script (脚本条目)
+            item_name : 选定类型下属的条目名
+            keyword   : platform/name/version/local_path/symbol_excu
+        规则:
+            1.只允许向前引用: 引用值取自已完成自引用解包的前序条目;
+            2.引用失败(条目缺失/关键字非法/值为空)时输出错误信息并停止解析,
+              返回 ok=False, 由调用方将相应对象从字典中删除;
+              script对象解引用失败则停止创建该脚本;
+            3.多轮迭代解析支持链式引用, 上限5轮防循环引用死循环。
+        """
+        pattern = re.compile(r"<(info|tool|script)\.([^.<>\s]+)\.([a-zA-Z_][a-zA-Z0-9_]*)>")
+        allow_kw = ("platform", "name", "version", "local_path", "symbol_excu")
+        repo_map = {"info": vpkg_info, "tool": vpkg_tool, "script": vpkg_script}
+
+        def _lookup(item_type: str, item_name: str, keyword: str):
+            if keyword not in allow_kw:
+                _func_aux.log_erro(f"erro->cross ref unsupported keyword...>{item_type}.{item_name}.{keyword}<")
+                return None
+            repo = repo_map[item_type]
+            node = repo if item_type == "info" else repo.get(item_name)
+            if node is None:
+                _func_aux.log_erro(f"erro->cross ref item not found...>{item_type}.{item_name}<")
+                return None
+            value = node.get(keyword)
+            if value is None or value == "":
+                _func_aux.log_erro(f"erro->cross ref keyword empty...>{item_type}.{item_name}.{keyword}<")
+                return None
+            return str(value)
+
+        for _ in range(5):
+            failed = False
+            changed = False
+
+            def _sub(m):
+                nonlocal failed, changed
+                if failed:
+                    return m.group(0)
+                val = _lookup(m.group(1), m.group(2), m.group(3))
+                if val is None:
+                    failed = True          # 引用失败: 停止解析
+                    return m.group(0)
+                changed = True
+                return val
+
+            new_text = pattern.sub(_sub, text)
+            if failed:
+                return (text, False)
+            if new_text != text:
+                text = new_text
+            if not changed:
+                break
+        # 迭代上限后仍残留合法引用格式 -> 视为循环引用, 判定失败
+        if pattern.search(text):
+            _func_aux.log_erro("erro->cross ref circular or unresolved reference!!!")
+            return (text, False)
+        return (text, True)
+
+    # ---------- 提取文本中跨条目引用的tool依赖名单 ----------
+    @staticmethod
+    def extract_tool_refs(text: str) -> list:
+        pattern = re.compile(r"<tool\.([^.<>\s]+)\.[a-zA-Z_][a-zA-Z0-9_]*>")
+        deps = []
+        for m in pattern.finditer(text):
+            name = m.group(1)
+            if name not in deps:
+                deps.append(name)
+        return deps
+
+    # ---------- 判断脚本依赖的tool是否全部已安装 ----------
+    @staticmethod
+    def script_deps_installed(script_name: str) -> bool:
+        for dep in vpkg_script_deps.get(script_name, []):
+            tool = vpkg_tool.get(dep)
+            if tool is None or not tool.get("install_statu", False):
+                return False
+        return True
+
+    # ---------- 配置块处理 ----------
+    @staticmethod
+    def extract_config_block(text: str, head_symbol: str, tail_symbol: str) -> str:
+        # 从配置文本中提取完整块(含头尾符号), 不存在返回空串
+        lines = _func_aux.split_lines(text)
+        begin, end = -1, -1
+        for i, ln in enumerate(lines):
+            if ln.strip() == head_symbol:
+                begin = i
+                continue
+            if begin >= 0 and ln.strip() == tail_symbol:
+                end = i
+                break
+        if begin >= 0 and end >= begin:
+            return _func_aux.join_lines(lines[begin:end + 1]) + "\n"
+        return ""
+
+    @staticmethod
+    def replace_config_block(text: str, head_symbol: str, tail_symbol: str, new_block: str) -> str:
+        # 替换配置文本中的指定块; 若不存在则追加到末尾
+        lines = _func_aux.split_lines(text)
+        begin, end = -1, -1
+        for i, ln in enumerate(lines):
+            if ln.strip() == head_symbol:
+                begin = i
+                continue
+            if begin >= 0 and ln.strip() == tail_symbol:
+                end = i
+                break
+        new_block = new_block.rstrip("\n")
+        if begin >= 0 and end >= begin:
+            new_lines = lines[:begin] + _func_aux.split_lines(new_block) + lines[end + 1:]
+            return _func_aux.join_lines(new_lines).rstrip("\n") + "\n"
+        base = text.rstrip("\n")
+        if base:
+            return base + "\n\n" + new_block + "\n"
+        return new_block + "\n"
+
+    # ---------- 系统调用 ----------
+    @staticmethod
+    def system_run_cmd(cmd) -> bool:
+        result = subprocess.run(cmd)
+        if result.returncode != 0:
+            _func_aux.log_erro(f"erro->_system_run_cmd...{cmd}")
+        return result.returncode == 0
+
+    @staticmethod
+    def run_cmd(cmd) -> subprocess.CompletedProcess:
+        return subprocess.run(cmd)
+
+
+_func_aux = _FuncAux()
+
+
+# ================= 颜色与日志打印封装 =================
+def log_info(msg):
+    _func_aux.log_info(msg)
+
+
+def log_warn(msg):
+    _func_aux.log_warn(msg)
+
+
+def log_erro(msg):
+    _func_aux.log_erro(msg)
+
 
 # ================= 软件全局变量 =================
 vpkg_root = str()                   # 01路径,软件二进制或脚本文件所在的文件夹
@@ -44,12 +463,11 @@ vpkg_zip_ext = dict()               # 05压缩包后缀名
 vpkg_tool_basic = list()            # 05基础软件环境
 vpkg_download_proxy = dict()        # 05下载代理, 采用xget代理: https://github.com/xixu-me/xget
 vpkg_conf = str()                   # 05配置文件解析出的配置
+vpkg_script_deps = dict()           # 05脚本跨条目依赖表: script_name -> [tool_name, ...]
 
-# 05软件内置默认配置
-vpkg_conf_default = """
-# lastEdit=>2026.11.25-21:23
-# lastEdit=>2026.11.16-20:54
-# lastEdit=>2026.11.12-20:05
+# ================= 05软件内置默认配置 =================
+vpkg_conf_default = r"""
+# lastEdit=>2026.12.06-18:00
 # creat:2026.02.01
 # vpkg基本配置
 info->vpkg
@@ -201,6 +619,18 @@ info->tool
         path=<local_path>
     over->env_arg
 over->tool
+# 脚本: prefix脚本
+info->script
+    platform: x64-win
+    name: prefix
+    version: v1.0
+    website: void
+    local_path: {vpkg_script}/prefix.bat
+    init->content
+        @echo off
+        call <tool.pixi.symbol_excu> shell --manifest-path <tool.pixi.local_path>/pixi.toml
+    over->content
+over->script
 # 工具软件: 编译
 info->tool
     platform: x64-win
@@ -386,6 +816,40 @@ info->tool
         path=<local_path>
     over->env_arg
 over->tool
+# 脚本: luarocks配置
+info->script
+    platform: x64-win
+    name: luarocks_config
+    version: v1.0
+    website: void
+    local_path: <tool.lua.local_path>/config.lua
+    init->content
+        lua_version = "5.5.0"
+        -- 1. 定义包的安装目录
+        rocks_trees = {
+            { name = "user", root = "<tool.lua.local_path>" },
+        }
+        -- 2. 定义环境路径
+        variables = {
+            -- Lua 解释器可执行文件全路径
+            LUA = "<tool.lua.local_path>/lua55.exe",
+            -- Lua 所在目录
+            LUA_DIR = "<tool.lua.local_path>",
+            -- 可执行文件目录
+            LUA_BINDIR = "<tool.lua.local_path>",
+            -- 头文件目录 (编译 luasocket 等库时必需)
+            LUA_INCDIR = "<tool.lua.local_path>/include",
+            -- 库文件目录
+            LUA_LIBDIR = "<tool.lua.local_path>",
+            -- 编译器设置 (Windows 下通常需要 MinGW 或 MSVC)
+            -- 如果使用 MinGW，可能需要指定以下变量：
+            -- CC = "x86_64-w64-mingw32-gcc",
+            -- LD = "x86_64-w64-mingw32-gcc",
+        }
+        -- 3. 运行时库设置 (视具体编译环境而定)
+        -- MSVCRT = "MSVCRT"
+    over->content
+over->script
 # 工具软件: 编译器, lua_onePro
 info->tool
     platform: x64-win
@@ -717,13 +1181,6 @@ info->script
 over->script
 """
 
-# ================= 颜色与日志打印封装 =================
-def log_info(msg):
-    print(f'[green]{msg}[/green]')
-def log_warn(msg):
-    print(f'[blue]{msg}[/blue]')
-def log_erro(msg):
-    print(f'[red]{msg}[/red]')
 
 # ================= 核心功能函数 =================
 # ================= 00.初始化 =================
@@ -734,23 +1191,27 @@ def init_program() -> str:
     global vpkg_tool, vpkg_toolFmt, vpkg_tool_kwOrder
     global vpkg_script, vpkg_scriptFmt, vpkg_script_kwOrder
     global vpkg_retvalu, vpkg_cmd, vpkg_zip_ext, vpkg_tool_basic
-    global vpkg_download_proxy, vpkg_conf
+    global vpkg_download_proxy, vpkg_conf, vpkg_script_deps
+
     # 判断是否是 PyInstaller 打包后的环境
     if getattr(sys, "frozen", False):
-        vpkg_root = os.path.dirname(sys.executable)
+        vpkg_root = _func_aux.path_dir(sys.executable)
     else:
-        vpkg_root = os.path.dirname(os.path.abspath(__file__))
-    vpkg_root = vpkg_root.replace("\\", "/")
-    vpkg_conf_path = f"{vpkg_root}/vpkg_config.txt"
+        vpkg_root = _func_aux.path_dir(_func_aux.path_abs(__file__))
+    vpkg_root = _func_aux.path_norm(vpkg_root)
+
+    vpkg_conf_path = f"{vpkg_root}/vpkg.cnf"
     vpkg_conf_symbol = ["info->vpkg", "info->tool", "info->script"]
+
     # 路径模板（由 extra_config 内的闭包最终解析）
     vpkg_root_system = "{vpkg_root}/{platform}"
     vpkg_root_tool = "{vpkg_root_system}/tool"
     vpkg_root_script = "{vpkg_root_system}/script"
     vpkg_root_cache = "{vpkg_root_system}/cache"
     vpkg_root_extra = "{vpkg_root_system}/cache/extra_dir"
+
     # vpkg_info
-    vpkg_info_kwOrder = ["platform", "name", "version", "website", "autor", "publish", "description", "switch_proxy","switch_downTool"]
+    vpkg_info_kwOrder = ["platform", "name", "version", "website", "autor", "publish", "description", "switch_proxy", "switch_downTool"]
     vpkg_infoFmt = {
         "platform": "x64-win",
         "name": "vpkg",
@@ -763,24 +1224,29 @@ def init_program() -> str:
         "switch_downTool": "wget",
     }
     vpkg_info = dict(vpkg_infoFmt)   # ★ 关键：用默认值填充，避免配置文件缺失时 KeyError
+
     # vpkg_tool
     vpkg_tool_kwOrder = ["platform", "name", "version", "website", "local_path", "symbol_excu", "install", "env_arg", "install_statu"]
     vpkg_toolFmt = {k: str() for k in vpkg_tool_kwOrder}
     vpkg_tool = {}
+
     # vpkg_script
     vpkg_script_kwOrder = ["platform", "name", "version", "website", "local_path", "content", "install_statu"]
     vpkg_scriptFmt = {k: str() for k in vpkg_script_kwOrder}
     vpkg_script = {}
+    vpkg_script_deps = {}            # ★ 脚本跨条目tool依赖表
+
     # 环境 & 命令
     vpkg_tool_basic = ["a7z", "aria2"]
     vpkg_retvalu = "ugv_retvalu"
-    vpkg_cmd = ["help", "list", "install", "remove", "shell", "excu", "gen_conf"]
+    vpkg_cmd = ["help", "list", "install", "remove", "shell", "excu", "gen_conf", "conf", "clean_cache", "clean"]
+
     # 压缩包后缀
     vpkg_zip_ext = {
         "single_file": (".7z", ".zip", ".rar", ".7z.exe"),
-        "multi_7z":   tuple(f".7z.{i:03d}" for i in range(1, 7)),
-        "multi_zip":  tuple(f".zip.{i:03d}" for i in range(1, 7)),
-        "multi_rar":  tuple(f".part{i:03d}.rar" for i in range(1, 7)),
+        "multi_7z": tuple(f".7z.{i:03d}" for i in range(1, 7)),
+        "multi_zip": tuple(f".zip.{i:03d}" for i in range(1, 7)),
+        "multi_rar": tuple(f".part{i:03d}.rar" for i in range(1, 7)),
         "default": (".7z", ".zip", ".rar", ".7z.exe", ".7z.001", ".zip.001", ".part001.rar"),
         "filter": (
             ".7z", ".zip", ".rar", ".7z.exe",
@@ -789,6 +1255,7 @@ def init_program() -> str:
             *[f".part{i:03d}.rar" for i in range(1, 7)],
         ),
     }
+
     # 下载代理
     vpkg_download_proxy = {
         "https://github.com/": "https://xget.xi-xu.me/gh/",
@@ -829,6 +1296,7 @@ def init_program() -> str:
     }
     return vpkg_retvalu
 
+
 # ================= 01.配置解析 =================
 def extra_config() -> str:
     def _resolve(text: str, platform: str, name: str, version: str, local_path: str) -> str:
@@ -845,40 +1313,38 @@ def extra_config() -> str:
             ("<local_path>", local_path),
             ("<symbol_excu>", local_path),    # 保留历史行为
         ):
-            text = text.replace(placeholder, value)
+            text = _func_aux.replace(text, placeholder, value)
         return text
 
     def _item_match() -> str:
-        user_content = ""
-        if os.path.exists(vpkg_conf_path):
-            with open(vpkg_conf_path, "r", encoding="utf8") as f:
-                user_content = f.read()
+        user_content = _func_aux.read_text(vpkg_conf_path, "")
         # ★ 默认在前，用户在后（用户覆盖默认）
         merged = vpkg_conf_default + "\n" + user_content
-        merged = re.sub(r"#.*$", "", merged, flags=re.MULTILINE)
-        lines = [ln for ln in merged.split("\n") if ln.strip()]
-        splits = [i for i, ln in enumerate(lines) if ln in vpkg_conf_symbol]
+        merged = _func_aux.remove_comment(merged)
+        lines = _func_aux.nonempty_lines(merged)
+        splits = [i for i, ln in enumerate(lines) if ln.strip() in vpkg_conf_symbol]
         splits.append(len(lines))
         for b in range(len(splits) - 1):
             block = lines[splits[b]:splits[b + 1]]
             if not block:
                 continue
-            head, tail = block[0], block[-1]
+            head, tail = block[0].strip(), block[-1].strip()
             # ---------- info->vpkg ----------
             if head == "info->vpkg" and tail == "over->vpkg":
                 kv = {}
                 for ln in block[1:-1]:
-                    if not ln.startswith("    ") or ":" not in ln:
-                        log_erro("erro->func:<extra_config>...config file “sftw” syntax panic!!!")
+                    stripped = ln.strip()
+                    if not stripped or ":" not in stripped:
+                        log_erro("erro->func:<extra_config>...config file sftw syntax panic!!!")
                         log_warn("\n".join(block))
                         return vpkg_retvalu
-                    k, _, v = ln[4:].partition(":")
+                    k, _, v = stripped.partition(":")
                     kv[k.strip()] = v.strip()
                 for key in vpkg_info_kwOrder:
                     if key not in kv:
                         continue
                     if key == "switch_proxy":
-                        vpkg_info[key] = (kv[key] == "True")
+                        vpkg_info[key] = _func_aux.to_bool(kv[key])
                         continue
                     if key == "switch_downTool":
                         vpkg_info[key] = kv[key]
@@ -889,19 +1355,19 @@ def extra_config() -> str:
             if head == "info->tool" and tail == "over->tool":
                 head_keys = ["platform", "name", "version", "website", "local_path", "symbol_excu"]
                 if len(block) < 1 + len(head_keys) + 1:
-                    log_erro("erro->func:<extra_config>...config file “tool” syntax panic!!!")
+                    log_erro("erro->func:<extra_config>...config file tool syntax panic!!!")
                     log_warn("\n".join(block))
                     continue
                 kv = {}
                 ok = True
                 for j, k in enumerate(head_keys):
-                    line = block[1 + j]
-                    if not line.startswith(f"    {k}:"):
+                    line = block[1 + j].strip()
+                    if not line.startswith(f"{k}:"):
                         ok = False
                         break
-                    kv[k] = line[4 + len(k) + 1:].strip()
+                    kv[k] = line[len(k) + 1:].strip()
                 if not ok:
-                    log_erro("erro->func:<extra_config>...config file “tool” syntax panic!!!")
+                    log_erro("erro->func:<extra_config>...config file tool syntax panic!!!")
                     log_warn("\n".join(block))
                     continue
                 if kv["platform"] != vpkg_info["platform"]:
@@ -944,19 +1410,19 @@ def extra_config() -> str:
             if head == "info->script" and tail == "over->script":
                 head_keys = ["platform", "name", "version", "website", "local_path"]
                 if len(block) < 1 + len(head_keys) + 1:
-                    log_erro("erro->func:<extra_config>...config file “script” syntax panic!!!")
+                    log_erro("erro->func:<extra_config>...config file script syntax panic!!!")
                     log_warn("\n".join(block))
                     continue
                 kv = {}
                 ok = True
                 for j, k in enumerate(head_keys):
-                    line = block[1 + j]
-                    if not line.startswith(f"    {k}:"):
+                    line = block[1 + j].strip()
+                    if not line.startswith(f"{k}:"):
                         ok = False
                         break
-                    kv[k] = line[4 + len(k) + 1:].strip()
+                    kv[k] = line[len(k) + 1:].strip()
                 if not ok:
-                    log_erro("erro->func:<extra_config>...config file “script” syntax panic!!!")
+                    log_erro("erro->func:<extra_config>...config file script syntax panic!!!")
                     log_warn("\n".join(block))
                     continue
                 if kv["platform"] != vpkg_info["platform"]:
@@ -1017,8 +1483,69 @@ def extra_config() -> str:
                 ("<name>", platform),
                 ("<version>", platform),
             ):
-                lp = lp.replace(k, v)
+                lp = _func_aux.replace(lp, k, v)
             script["local_path"] = lp
+        # ★ 跨条目引用解析(自引用已完成, 满足"只允许向前引用")
+        # 引用失败: 输出错误并停止, 将相应对象从字典中删除; script失败则不创建该脚本
+        for tool_name in list(vpkg_tool.keys()):
+            tool = vpkg_tool[tool_name]
+            ok = True
+            new_lp, r1 = _func_aux.resolve_cross_ref(tool["local_path"])
+            new_sym, r2 = _func_aux.resolve_cross_ref(tool["symbol_excu"])
+            ok = r1 and r2
+            new_install = {}
+            if ok:
+                for k, vs in tool["install"].items():
+                    nk, rk = _func_aux.resolve_cross_ref(k)
+                    nvs = []
+                    rv_all = rk
+                    for v in vs:
+                        nv, rv = _func_aux.resolve_cross_ref(v)
+                        nvs.append(nv)
+                        rv_all = rv_all and rv
+                    if not rv_all:
+                        ok = False
+                        break
+                    new_install[nk] = nvs
+            new_env = {}
+            if ok:
+                for k, vs in tool["env_arg"].items():
+                    nk, rk = _func_aux.resolve_cross_ref(k)
+                    nvs = []
+                    rv_all = rk
+                    for v in vs:
+                        nv, rv = _func_aux.resolve_cross_ref(v)
+                        nvs.append(nv)
+                        rv_all = rv_all and rv
+                    if not rv_all:
+                        ok = False
+                        break
+                    new_env[nk] = nvs
+            if not ok:
+                log_erro(f"erro->cross ref failed, remove tool from repo...>{tool_name}<")
+                del vpkg_tool[tool_name]
+                continue
+            tool["local_path"] = new_lp
+            tool["symbol_excu"] = new_sym
+            tool["install"] = new_install
+            tool["env_arg"] = new_env
+        for script_name in list(vpkg_script.keys()):
+            script = vpkg_script[script_name]
+            # ★ 解析前记录跨条目tool依赖(解析后占位符消失, 必须先提取)
+            deps = _func_aux.extract_tool_refs(script["local_path"])
+            for d in _func_aux.extract_tool_refs(script["content"]):
+                if d not in deps:
+                    deps.append(d)
+            vpkg_script_deps[script_name] = deps
+            new_lp, r1 = _func_aux.resolve_cross_ref(script["local_path"])
+            new_content, r2 = _func_aux.resolve_cross_ref(script["content"])
+            if not (r1 and r2):
+                log_erro(f"erro->cross ref failed, stop create script and remove from repo...>{script_name}<")
+                del vpkg_script[script_name]
+                vpkg_script_deps.pop(script_name, None)
+                continue
+            script["local_path"] = new_lp
+            script["content"] = new_content
         return vpkg_retvalu
 
     def _item_check() -> str:
@@ -1027,29 +1554,28 @@ def extra_config() -> str:
             for name in list(kind.keys()):
                 if kind[name]["platform"] != platform:
                     del kind[name]
-        # 创建必要的文件目录
+                    if kind is vpkg_script:
+                        vpkg_script_deps.pop(name, None)
+        # 创建必要的文件目录(递归创建, 避免父目录缺失导致失败)
         for d in (vpkg_root_cache, vpkg_root_tool, vpkg_root_script):
-            if not os.path.exists(d):
-                os.mkdir(d)
+            if not _func_aux.exists(d):
+                _func_aux.makedirs(d)
                 log_warn(f"info->creat dir...>{d}<")
         # 检查安装状态
         for tool in vpkg_tool.values():
-            tool["install_statu"] = os.path.exists(tool["symbol_excu"])
+            tool["install_statu"] = _func_aux.exists(tool["symbol_excu"])
         for script in vpkg_script.values():
-            script["install_statu"] = os.path.exists(script["local_path"])
-        # pixi 特殊处理
-        if "pixi" in vpkg_tool and vpkg_tool["pixi"]["install_statu"]:
-            pixi_excu = vpkg_tool["pixi"]["symbol_excu"]
-            pixi_home = vpkg_tool["pixi"]["local_path"]
-            vpkg_script["prefix"] = {
-                "platform": "x64-win",
-                "name": "prefix",
-                "version": "1.0",
-                "website": "void",
-                "local_path": f"{vpkg_root_script}/prefix.bat",
-                "content": f"@echo off\ncall {pixi_excu} shell --manifest-path {pixi_home}/pixi.toml",
-                "install_statu": True,
-            }
+            script["install_statu"] = _func_aux.exists(script["local_path"])
+
+        def unique_handle() -> str:
+            # pixi特殊处理: prefix条目已在默认配置中声明(跨条目引用pixi),
+            # 仅在pixi已安装时刷新其状态, 避免覆盖用户自定义content
+            if "pixi" in vpkg_tool and vpkg_tool["pixi"]["install_statu"]:
+                if "prefix" in vpkg_script:
+                    vpkg_script["prefix"]["install_statu"] = _func_aux.exists(vpkg_script["prefix"]["local_path"])
+            return vpkg_retvalu
+
+        unique_handle()
         return vpkg_retvalu
 
     def vpkg_root_extra() -> str:
@@ -1064,15 +1590,19 @@ def extra_config() -> str:
         return vpkg_retvalu
 
     def _install_script() -> str:
-        for script in vpkg_script.values():
+        for script_name, script in vpkg_script.items():
             if script["install_statu"]:
                 continue
-            with open(script["local_path"], "w") as f:
-                f.write(script["content"])
+            # ★ 需求1: 跨引用tool未安装 -> 不创建脚本(保留条目, 待tool安装后补建)
+            if not _func_aux.script_deps_installed(script_name):
+                log_warn(f"warn->script deps tool not installed, skip create...>{script_name}<...deps...>{vpkg_script_deps.get(script_name, [])}<")
+                continue
+            _func_aux.write_text(script["local_path"], script["content"])
+            script["install_statu"] = True
             log_info(f"info->func:extra_config._install_script, install script...>{script['local_path']}<")
         return vpkg_retvalu
 
-    if not os.path.exists(vpkg_conf_path):
+    if not _func_aux.exists(vpkg_conf_path):
         log_warn(f"warn->config file miss...>{vpkg_conf_path}<")
     _item_match()     # 内部已处理文件缺失 + 默认配置填充
     vpkg_root_extra() # 用最新 platform 计算 5 个 root
@@ -1080,6 +1610,7 @@ def extra_config() -> str:
     _item_check()
     _install_script()
     return vpkg_retvalu
+
 
 # ================= 02.命令解析 =================
 def extra_command() -> str:
@@ -1097,42 +1628,32 @@ def extra_command() -> str:
         return (sys.argv[1], sys.argv[2:])
 
     def _clean_dir(aim_path: str) -> str:
-        if not os.path.exists(aim_path):
-            log_warn(f"warn->not exists the dir...>{aim_path}<")
-            return vpkg_retvalu
-        shutil.rmtree(aim_path)
-        os.mkdir(aim_path)
-        log_warn(f"warn->clean the dir...>{aim_path}<")
-        return vpkg_retvalu
+        return _func_aux.clean_dir(aim_path)
 
     def _system_run_cmd(cmd) -> bool:
-        result = subprocess.run(cmd)
-        if result.returncode != 0:
-            log_erro(f"erro->_system_run_cmd...{cmd}")
-        return result.returncode == 0
+        return _func_aux.system_run_cmd(cmd)
 
     def _file_download(file_url: str, out_dir: str) -> bool:
         real_url = file_url
         if vpkg_info["switch_proxy"]:
             for prefix, xget in vpkg_download_proxy.items():
                 if prefix in real_url:
-                    real_url = real_url.replace(prefix, xget)
+                    real_url = _func_aux.replace(real_url, prefix, xget)
         select_downTool = vpkg_info["switch_downTool"]
         cmd = list()
         aria2_statu = vpkg_tool["aria2"]["install_statu"]
         aria2_excu = vpkg_tool["aria2"]["symbol_excu"]
         wget_statu = vpkg_tool["wget"]["install_statu"]
         wget_excu = vpkg_tool["wget"]["symbol_excu"]
-        if aria2_statu and select_downTool=="aria2":
-            # cmd = [aria2_excu, real_url, f"--dir={out_dir}", "--allow-overwrite=true","--max-connection-per-server=16", "--min-split-size=1M"]
-            cmd = [aria2_excu, real_url, f"--dir={out_dir}", "--allow-overwrite=true","--max-connection-per-server=16"]
-        if wget_statu and select_downTool=="wget":
+        if aria2_statu and select_downTool == "aria2":
+            cmd = [aria2_excu, real_url, f"--dir={out_dir}", "--allow-overwrite=true", "--max-connection-per-server=16"]
+        if wget_statu and select_downTool == "wget":
             cmd = [wget_excu, "-P", out_dir, real_url]
-        if len(cmd)==0:
+        if len(cmd) == 0:
             log_erro("erro->no download tool (aria2 or wget)...")
             return False
         log_info(f"info->running command...\n\t{' '.join(cmd)}")
-        result = subprocess.run(cmd)
+        result = _func_aux.run_cmd(cmd)
         if result.returncode != 0:
             log_erro(f"erro->download failed (code={result.returncode}): {file_url}")
         return result.returncode == 0
@@ -1141,7 +1662,7 @@ def extra_command() -> str:
         exe = vpkg_tool["a7z"]["symbol_excu"]
         cmd = [exe, "x", file_path, "-o" + out_dir, "-y"]
         log_info(f"info->running command...\n\t{' '.join(cmd)}")
-        result = subprocess.run(cmd)
+        result = _func_aux.run_cmd(cmd)
         if result.returncode != 0:
             log_erro(f"erro->unzip failed (code={result.returncode}): {file_path}")
         return result.returncode == 0
@@ -1150,7 +1671,7 @@ def extra_command() -> str:
         log_warn("info->vpkg sftw info start!!!")
         for k, v in vpkg_info.items():
             log_info(f"\t{k:<12}->\t{v}")
-        log_warn("info->vpkg usage...>vpkg \\[command] \\[argument]<")
+        log_warn("info->vpkg usage...>vpkg [command] [argument]<")
         for c in vpkg_cmd:
             log_info(f"\tsupport command: {c}")
         log_warn("info->vpkg sftw info end!!!")
@@ -1183,7 +1704,7 @@ def extra_command() -> str:
         shell_var = {}
         path_key = "PATH"
         for k in origin_var.keys():
-            shell_var[k] = origin_var[k].replace("\\", "/")
+            shell_var[k] = _func_aux.path_norm(origin_var[k])
             if k.lower() == "path":
                 path_key = k
         for tool in vpkg_tool.values():
@@ -1199,96 +1720,82 @@ def extra_command() -> str:
         shell_var[path_key] = f"{shell_var[path_key]};{vpkg_root_script}"
         if os.name == "nt":
             new_shell_arg = "title vpkg && prompt (vpkg) $P$G"
-            subprocess.run(["cmd", "/k", new_shell_arg], env=shell_var)
+            _func_aux.run_cmd(["cmd", "/k", new_shell_arg])
             sys.exit(0)
         return vpkg_retvalu
 
     def _cmd_install(tool_name: str) -> str:
-        def _get_file_and_dir(aim_path: str) -> tuple:
-            file_list, dir_list = [], []
-            for idx in os.scandir(aim_path):
-                if idx.is_file():
-                    file_list.append(idx.path)
-                if idx.is_dir():
-                    dir_list.append(idx.path)
-            return (file_list, dir_list)
-
-        def _get_differ_item(listA: list, listB: list) -> list:
-            return [item for item in listB if item not in listA]
-
-        def _get_stop_dir(aim_path: str) -> str:
-            current = aim_path
-            while True:
-                entries = [e for e in os.listdir(current) if not e.startswith('.')]
-                subdirs = [e for e in entries if os.path.isdir(os.path.join(current, e))]
-                if len(entries) != 1 or len(subdirs) != 1:
-                    return current
-                current = os.path.join(current, subdirs[0])
-
         def _install_script(script_name: str) -> str:
             if script_name not in vpkg_script:
                 log_erro(f"erro->not exist script config...>{script_name}<")
                 return vpkg_retvalu
+            # ★ 需求1门控: 依赖tool未全部安装则不创建
+            if not _func_aux.script_deps_installed(script_name):
+                log_warn(f"warn->script deps tool not installed, skip create...>{script_name}<")
+                return vpkg_retvalu
             script = vpkg_script[script_name]
-            with open(script["local_path"], "w") as f:
-                f.write(script["content"])
+            _func_aux.write_text(script["local_path"], script["content"])
+            script["install_statu"] = True
             return vpkg_retvalu
 
         def _install_sftw(tool_name: str) -> str:
             cache_dir = vpkg_root_cache
             extra_dir = f"{cache_dir}/extra_dir"
             _clean_dir(cache_dir)
-            os.makedirs(extra_dir, exist_ok=True)
-            cache_init_file, _ = _get_file_and_dir(cache_dir)
+            _func_aux.makedirs(extra_dir)
+            cache_init_file, _ = _func_aux.scandir_files_dirs(cache_dir)
             for install_dir, url_list in vpkg_tool[tool_name]["install"].items():
-                os.makedirs(install_dir, exist_ok=True)
+                _func_aux.makedirs(install_dir)
                 _clean_dir(install_dir)
                 for url in url_list:
                     if not _file_download(url, cache_dir):
                         log_erro(f"erro->abort install {tool_name}, download failed")
                         return vpkg_retvalu
-                cache_over_file, _ = _get_file_and_dir(cache_dir)
-                download_file_list = _get_differ_item(cache_init_file, cache_over_file)
+                cache_over_file, _ = _func_aux.scandir_files_dirs(cache_dir)
+                download_file_list = _func_aux.list_differ(cache_init_file, cache_over_file)
                 pack_file, move_file = [], []
                 for idx in download_file_list:
-                    file = os.path.split(idx)[1]
-                    ispack = any(file.endswith(ext) for ext in vpkg_zip_ext["default"])
+                    file = _func_aux.path_base(idx)
+                    ispack = any(_func_aux.endswith(file, ext) for ext in vpkg_zip_ext["default"])
                     (pack_file if ispack else move_file).append(idx)
                 for idx in pack_file:
                     _clean_dir(extra_dir)
                     _file_unzip(idx, extra_dir)
-                    unpack_dir = _get_stop_dir(extra_dir)
-                    shutil.copytree(unpack_dir, install_dir, dirs_exist_ok=True)
+                    unpack_dir = _func_aux.get_stop_dir(extra_dir)
+                    _func_aux.copy_tree(unpack_dir, install_dir)
                 for idx in move_file:
-                    file = os.path.split(idx)[1]
-                    new_file = os.path.join(install_dir, file)
-                    os.rename(idx, new_file)
+                    file = _func_aux.path_base(idx)
+                    new_file = _func_aux.path_join(install_dir, file)
+                    _func_aux.rename(idx, new_file)
             return vpkg_retvalu
 
-        def _unique_handle(tool_name: str) -> str:
+        def unique_handle(tool_name: str) -> str:
+            # ★ 需求2: tool安装成功后, 安装所有跨引用该tool的脚本
+            for script_name, deps in vpkg_script_deps.items():
+                if tool_name in deps and script_name in vpkg_script:
+                    if _func_aux.script_deps_installed(script_name):
+                        _install_script(script_name)
+                        log_info(f"info->install cross-ref script for...>{tool_name}<...>{script_name}<")
             if tool_name == "pixi":
                 log_info("info->install DLC(init home) for...>pixi<")
                 pixi_excu = vpkg_tool["pixi"]["symbol_excu"]
                 pixi_home = vpkg_tool["pixi"]["local_path"]
                 _system_run_cmd([pixi_excu, "init", pixi_home])
-                _install_script("prefix")
             if tool_name == "python":
                 log_info("info->install DLC(pip) for...>python<")
                 path_install = list(vpkg_tool[tool_name]["install"].keys())[0]
                 file_pth, file_pip, file_py = "", "", ""
                 for idx in os.scandir(path_install):
                     fp = idx.path
-                    if fp.endswith("._pth"):
+                    if _func_aux.endswith(fp, "._pth"):
                         file_pth = fp
-                    if fp.endswith("get-pip.py"):
+                    if _func_aux.endswith(fp, "get-pip.py"):
                         file_pip = fp
-                    if fp.endswith("python.exe"):
+                    if _func_aux.endswith(fp, "python.exe"):
                         file_py = fp
                 if file_pth:
-                    with open(file_pth, "r") as f:
-                        new_content = f.read().replace("#import site", "import site")
-                    with open(file_pth, "w") as f:
-                        f.write(new_content)
+                    new_content = _func_aux.replace(_func_aux.read_text(file_pth), "#import site", "import site")
+                    _func_aux.write_text(file_pth, new_content)
                 if file_pth and file_pip and file_py:
                     _system_run_cmd([file_py, file_pip])
             if tool_name == "rust":
@@ -1298,89 +1805,32 @@ def extra_command() -> str:
                 os.environ["cargo_home"] = rust_env["cargo_home"][0]
                 _system_run_cmd([vpkg_tool["rust"]["symbol_excu"]])
             if tool_name == "lua":
-                log_info("info->install DLC(luarocks config.lua) for...>lua<")
-                lua_ver = "5.5.0"
+                log_info("info->install DLC(lua.exe copy) for...>lua<")
                 lua_root = vpkg_tool["lua"]["local_path"]
-                lua_include = f"{lua_root}/include"
                 lua_excu = vpkg_tool["lua"]["symbol_excu"]
                 # 修复：不要被 luac* 覆盖（lua55.exe 才是解释器）
                 lua_excu_copy = f"{lua_root}/lua.exe"
-                if not os.path.exists(lua_excu_copy):
-                    shutil.copy2(lua_excu, lua_excu_copy)
-                # mingw-lite 存在性检查
-                if "mingw-lite" not in vpkg_tool:
-                    log_erro("erro->mingw-lite not found in repo, cannot configure luarocks!!!")
-                    return vpkg_retvalu
-                mingw_root = vpkg_tool["mingw-lite"]["local_path"]
-                mingw_statu = vpkg_tool["mingw-lite"]["install_statu"]
-                mingw_root_to_lua = f"{lua_root}/mingw-lite"
-                config_content = (
-                    f'lua_version = "{lua_ver}"\n'
-                    'rocks_trees = {\n'
-                    f'\t{{name = "user",root = "{lua_root}",}},\n'
-                    '}\n'
-                    'variables = {\n'
-                    f'\tCC = "{mingw_root_to_lua}/bin/gcc.exe",\n'
-                    f'\tCXX = "{mingw_root_to_lua}/bin/g++.exe",\n'
-                    f'\tLD = "{mingw_root_to_lua}/bin/gcc.exe",\n'
-                    f'\tAR = "{mingw_root_to_lua}/bin/ar.exe",\n'
-                    f'\tLUA = "{lua_excu_copy}",\n'
-                    f'\tLUA_BINDIR = "{lua_root}",\n'
-                    f'\tLUA_INCDIR = "{lua_include}",\n'
-                    f'\tLUA_LIBDIR = "{lua_root}",\n'
-                    f'\tLUA_VERSION = "{lua_ver}",\n'
-                    '\tLINKFLAGS = "-shared",\n'
-                    '}'
-                )
-                vpkg_script["luarocks_config"] = {
-                    "platform": "x64-win",
-                    "name": "luarocks_config",
-                    "version": "v1.0",
-                    "website": "void",
-                    "local_path": f"{lua_root}/config.lua",
-                    "content": config_content,
-                    "install_statu": False,
-                }
-                _install_script("luarocks_config")
-                if not mingw_statu:
-                    _install_sftw("mingw-lite")
-                    if os.path.exists(mingw_root) and not os.path.exists(mingw_root_to_lua):
-                        os.rename(mingw_root, mingw_root_to_lua)
-                elif os.path.exists(mingw_root) and not os.path.exists(mingw_root_to_lua):
-                    shutil.copytree(mingw_root, mingw_root_to_lua)
+                if not _func_aux.exists(lua_excu_copy):
+                    _func_aux.copy_file(lua_excu, lua_excu_copy)
+                # luarocks_config脚本由默认配置声明(跨条目引用lua), 已由上方通用段补建
             if tool_name == "vcpkg":
                 log_info("info->install DLC(vcpkg.exe) for...>vcpkg<")
-                vcpkg_root = vpkg_tool["vcpkg"]["local_path"]
-                _system_run_cmd([f"{vcpkg_root}/bootstrap-vcpkg.bat"])
+                vcpkg_local_root = vpkg_tool["vcpkg"]["local_path"]
+                _system_run_cmd([f"{vcpkg_local_root}/bootstrap-vcpkg.bat"])
             if tool_name == "msvc_kit":
                 log_info("info->install DLC(msvc_kit) for...>msvc_kit<")
                 msvc_kit_root = vpkg_tool["msvc_kit"]["local_path"]
                 msvc_kit_excu = vpkg_tool["msvc_kit"]["symbol_excu"]
                 msvc_kit_excu_copy = f"{msvc_kit_root}/msvc_kit.exe"
-                if not os.path.exists(msvc_kit_excu_copy):
-                    shutil.copy2(msvc_kit_excu, msvc_kit_excu_copy)
+                if not _func_aux.exists(msvc_kit_excu_copy):
+                    _func_aux.copy_file(msvc_kit_excu, msvc_kit_excu_copy)
                 _system_run_cmd([msvc_kit_excu_copy, "bundle", "--accept-license",
                                  "--arch", "x64", "--output", msvc_kit_root])
-            if tool_name == "msvc_delphier":
-                log_info("info->install DLC(msvc_kit) for...>msvc_delphier<")
-                msvc_root = vpkg_tool["msvc_delphier"]["local_path"]
-                msvc_bat = vpkg_tool["msvc_delphier"]["symbol_excu"]
-                msvc_bat_copy  = "%s/%s"%(msvc_root,"msvc_env.bat")
-                if not os.path.exists(msvc_bat_copy):
-                    shutil.copy2(msvc_bat,msvc_bat_copy)
-            if tool_name == "msvc_chnlm":
-                log_info("info->install DLC(msvc_kit) for...>msvc_chnlm<")
-                msvc_root = vpkg_tool["msvc_chnlm"]["local_path"]
-                msvc_bat = vpkg_tool["msvc_chnlm"]["symbol_excu"]
-                msvc_bat_copy  = "%s/%s"%(msvc_root,"msvc_env.bat")
-                if not os.path.exists(msvc_bat_copy):
-                    shutil.copy2(msvc_bat,msvc_bat_copy)
-            return vpkg_retvalu
 
         def _run(tool_name: str) -> str:
             log_info("info->cheak the repo for aim sftw...")
             if not tool_name or tool_name == vpkg_retvalu:
-                log_erro("erro->command “install” argu is empty...")
+                log_erro("erro->command install argu is empty...")
                 return vpkg_retvalu
             if tool_name not in vpkg_tool:
                 log_erro(f"erro->platform...>{vpkg_info['platform']}<...the repo not contain...>{tool_name}<")
@@ -1393,10 +1843,12 @@ def extra_command() -> str:
                 log_info(f"info->the sftw >{tool_name}< already install!!!")
                 return vpkg_retvalu
             _install_sftw(tool_name)
-            _unique_handle(tool_name)
-            if not os.path.exists(vpkg_tool[tool_name]["symbol_excu"]):
+            # ★ 先确认安装成功并刷新状态, 再触发依赖脚本补建(需求2)
+            if not _func_aux.exists(vpkg_tool[tool_name]["symbol_excu"]):
                 log_erro(f"erro->install faild...>{tool_name}<")
                 return vpkg_retvalu
+            vpkg_tool[tool_name]["install_statu"] = True
+            unique_handle(tool_name)
             log_info(f"info->install success...>{tool_name}<")
             return vpkg_retvalu
 
@@ -1414,21 +1866,30 @@ def extra_command() -> str:
             log_erro(f"erro->not install the sftw...>{tool_name}<")
             return vpkg_retvalu
         install_path = vpkg_tool[tool_name]["local_path"]
-        install_path_father = os.path.split(install_path)[0]
-        shutil.rmtree(install_path)
-        if os.path.exists(install_path_father) and len(os.listdir(install_path_father)) == 0:
-            shutil.rmtree(install_path_father)
+        install_path_father = _func_aux.path_split(install_path)[0]
+        _func_aux.remove_tree(install_path)
+        if _func_aux.exists(install_path_father) and len(os.listdir(install_path_father)) == 0:
+            _func_aux.remove_tree(install_path_father)
+        vpkg_tool[tool_name]["install_statu"] = False
+
         # 特殊处理
-        if tool_name == "pixi" and "prefix" in vpkg_script:
-            prefix_path = vpkg_script["prefix"]["local_path"]
-            if os.path.exists(prefix_path):
-                os.remove(prefix_path)
+        def unique_handle(tool_name: str) -> str:
+            # ★ 需求3: tool卸载成功后, 删除所有跨引用该tool的脚本文件
+            # 仅删文件并置状态False, 保留条目与依赖表, 便于重装tool后自动重建
+            for script_name, deps in vpkg_script_deps.items():
+                if tool_name in deps and script_name in vpkg_script:
+                    script = vpkg_script[script_name]
+                    _func_aux.remove_file(script["local_path"])
+                    script["install_statu"] = False
+                    log_warn(f"warn->remove cross-ref script for...>{tool_name}<...>{script_name}<")
+            return vpkg_retvalu
+        unique_handle(tool_name)
         log_warn(f"warn->success remove sftw...>{tool_name}<")
         return vpkg_retvalu
 
     def _cmd_excu(cmd_valu: list) -> bool:
         if not cmd_valu:
-            log_erro("erro->command “excu” argument is empty...")
+            log_erro("erro->command excu argument is empty...")
             return False
         tool_name = cmd_valu[0]
         if tool_name in vpkg_tool:
@@ -1439,16 +1900,217 @@ def extra_command() -> str:
             log_erro(f"erro->platform...>{vpkg_info['platform']}<...repo not exist...>{tool_name}<")
             return False
         log_info(f"info->running command...\n\t{' '.join(cmd)}")
-        result = subprocess.run(cmd)
+        result = _func_aux.run_cmd(cmd)
         if result.returncode != 0:
             log_erro("erro->running command...erro exit!!!")
         return result.returncode == 0
 
     def _cmd_gen_conf(cmd_valu: list) -> str:
-        out_file = f"{vpkg_root}/vpkg_tmp.txt"
-        with open(out_file, "w", encoding="utf8") as f:
-            f.write(vpkg_conf_default)
+        out_file = f"{vpkg_root}/tmp.cnf"
+        _func_aux.write_text(out_file, vpkg_conf_default)
         log_warn(f"warn->export conf to...>{out_file}<")
+        return vpkg_retvalu
+
+    def _cmd_conf(cmd_valu: list) -> str:
+        """
+        修改配置文件中的 info->vpkg 块。
+        用法:
+            vpkg conf list
+            vpkg conf reset
+            vpkg conf key=value [key=value ...]
+        规则:
+            1.只能修改 info->vpkg 块;
+            2.配置文件存在且有 info->vpkg: 直接修改;
+            3.配置文件存在但无 info->vpkg: 追加默认 info->vpkg 后修改;
+            4.配置文件不存在: 创建配置文件并写入默认 info->vpkg 后修改。
+        """
+        def _get_default_vpkg_block() -> str:
+            block = _func_aux.extract_config_block(vpkg_conf_default, "info->vpkg", "over->vpkg")
+            if not block:
+                log_erro("erro->default config missing info->vpkg block!!!")
+            return block
+
+        def _ensure_conf_file_and_vpkg_block() -> str:
+            # 确保配置文件存在且包含 info->vpkg 块, 返回当前配置文件内容
+            default_block = _get_default_vpkg_block()
+            if not default_block:
+                return ""
+            if not _func_aux.exists(vpkg_conf_path):
+                _func_aux.write_text(vpkg_conf_path, default_block)
+                log_warn(f"warn->config file created...>{vpkg_conf_path}<")
+                return default_block
+            content = _func_aux.read_text(vpkg_conf_path, "")
+            old_block = _func_aux.extract_config_block(content, "info->vpkg", "over->vpkg")
+            if old_block:
+                return content
+            content = _func_aux.replace_config_block(content, "info->vpkg", "over->vpkg", default_block)
+            _func_aux.write_text(vpkg_conf_path, content)
+            log_warn(f"warn->append default info->vpkg block to config...>{vpkg_conf_path}<")
+            return content
+
+        def _parse_vpkg_block(block: str) -> dict:
+            kv = {}
+            for ln in _func_aux.split_lines(block):
+                stripped = ln.strip()
+                if not stripped:
+                    continue
+                if stripped in ("info->vpkg", "over->vpkg"):
+                    continue
+                if ":" not in stripped:
+                    continue
+                k, _, v = stripped.partition(":")
+                k, v = k.strip(), v.strip()
+                if k:
+                    kv[k] = v
+            return kv
+
+        def _build_vpkg_block(kv: dict) -> str:
+            # 按 vpkg_info_kwOrder 顺序生成 info->vpkg 块, 未知字段不写入
+            lines = ["info->vpkg"]
+            for key in vpkg_info_kwOrder:
+                if key in kv:
+                    value = kv[key]
+                elif key in vpkg_info:
+                    value = vpkg_info[key]
+                else:
+                    value = ""
+                lines.append(f"    {key}: {value}")
+            lines.append("over->vpkg")
+            return _func_aux.join_lines(lines) + "\n"
+
+        def _check_conf_kv(kv: dict) -> bool:
+            ok = True
+            for k, v in kv.items():
+                if k not in vpkg_info_kwOrder:
+                    log_erro(f"erro->conf unsupported info->vpkg keyword...>{k}<")
+                    ok = False
+                    continue
+                if k == "switch_proxy":
+                    if not _func_aux.is_bool_text(v):
+                        log_erro("erro->conf switch_proxy must be True or False")
+                        ok = False
+                    continue
+                if k == "switch_downTool":
+                    if v not in ("wget", "aria2"):
+                        log_erro("erro->conf switch_downTool must be wget or aria2")
+                        ok = False
+                    continue
+                if "\n" in v or "\r" in v:
+                    log_erro(f"erro->conf value can not contain newline...>{k}<")
+                    ok = False
+            return ok
+
+        def _show_conf_usage():
+            log_warn("info->vpkg conf usage:")
+            log_info("\tvpkg conf list")
+            log_info("\tvpkg conf reset")
+            log_info("\tvpkg conf key=value")
+            log_info("\tvpkg conf key=value key=value ...")
+            log_warn("info->support info->vpkg keywords:")
+            for key in vpkg_info_kwOrder:
+                log_info(f"\t{key}")
+
+        def _show_current_conf() -> str:
+            content = _ensure_conf_file_and_vpkg_block()
+            if not content:
+                return vpkg_retvalu
+            block = _func_aux.extract_config_block(content, "info->vpkg", "over->vpkg")
+            kv = _parse_vpkg_block(block)
+            log_warn("info->current info->vpkg config:")
+            for key in vpkg_info_kwOrder:
+                if key in kv:
+                    log_info(f"\t{key:<16}-> {kv[key]}")
+            return vpkg_retvalu
+
+        def _reset_conf() -> str:
+            content = _ensure_conf_file_and_vpkg_block()
+            if not content:
+                return vpkg_retvalu
+            default_block = _get_default_vpkg_block()
+            if not default_block:
+                return vpkg_retvalu
+            new_content = _func_aux.replace_config_block(content, "info->vpkg", "over->vpkg", default_block)
+            _func_aux.write_text(vpkg_conf_path, new_content)
+            log_warn(f"warn->reset info->vpkg config success...>{vpkg_conf_path}<")
+            return vpkg_retvalu
+
+        def _change_conf(change_kv: dict) -> str:
+            content = _ensure_conf_file_and_vpkg_block()
+            if not content:
+                return vpkg_retvalu
+            old_block = _func_aux.extract_config_block(content, "info->vpkg", "over->vpkg")
+            old_kv = _parse_vpkg_block(old_block)
+            if not _check_conf_kv(change_kv):
+                log_erro("erro->conf modify aborted!!!")
+                return vpkg_retvalu
+            for k, v in change_kv.items():
+                old_kv[k] = v
+            new_block = _build_vpkg_block(old_kv)
+            new_content = _func_aux.replace_config_block(content, "info->vpkg", "over->vpkg", new_block)
+            _func_aux.write_text(vpkg_conf_path, new_content)
+            log_warn(f"warn->modify info->vpkg config success...>{vpkg_conf_path}<")
+            for k, v in change_kv.items():
+                log_info(f"\t{k:<16}-> {v}")
+            return vpkg_retvalu
+
+        if not cmd_valu:
+            _show_conf_usage()
+            return vpkg_retvalu
+        if len(cmd_valu) == 1 and cmd_valu[0] == "list":
+            return _show_current_conf()
+        if len(cmd_valu) == 1 and cmd_valu[0] == "reset":
+            return _reset_conf()
+        change_kv = _func_aux.parse_kv_args(cmd_valu)
+        if not change_kv:
+            _show_conf_usage()
+            return vpkg_retvalu
+        return _change_conf(change_kv)
+
+    def _cmd_clean_cache(cmd_valu: list) -> str:
+        """
+        假删除 <platform>/cache:
+        将 cache 重命名为 cache_bak_<时间戳> 保留备份, 再创建新的空 cache。
+        用法:
+            vpkg clean_cache            # 自动时间戳命名备份
+            vpkg clean_cache mybak      # 自定义备份后缀 -> cache_bak_mybak
+        """
+        cache_dir = vpkg_root_cache
+        suffix = cmd_valu[0] if cmd_valu else ""
+        if suffix:
+            # 备份后缀不允许路径分隔符, 防止越权写到其他目录
+            if "/" in suffix or "\\" in suffix or ":" in suffix:
+                log_erro(f"erro->clean_cache invalid backup suffix...>{suffix}<")
+                return vpkg_retvalu
+        try:
+            _func_aux.fake_delete_dir(cache_dir, suffix)
+        except OSError as e:
+            log_erro(f"erro->clean_cache failed(file busy?)...>{e}<")
+            return vpkg_retvalu
+        # 重建解压子目录, 保持目录结构完整
+        _func_aux.makedirs(vpkg_root_extra)
+        log_info(f"info->clean_cache success...>{cache_dir}<")
+        return vpkg_retvalu
+
+    def _cmd_clean(cmd_valu: list) -> str:
+        """
+        真删除 <platform>/cache:
+        直接删除整个 cache 目录, 不做任何备份保留, 然后重建空目录结构。
+        用法:
+            vpkg clean
+        """
+        cache_dir = vpkg_root_cache
+        if not _func_aux.exists(cache_dir):
+            log_warn(f"warn->not exists the dir...>{cache_dir}<")
+        else:
+            try:
+                _func_aux.remove_tree(cache_dir)
+                log_warn(f"warn->clean(remove) the dir...>{cache_dir}<")
+            except OSError as e:
+                log_erro(f"erro->clean failed(file busy?)...>{e}<")
+                return vpkg_retvalu
+        _func_aux.makedirs(cache_dir)
+        _func_aux.makedirs(vpkg_root_extra)
+        log_info(f"info->clean success...>{cache_dir}<")
         return vpkg_retvalu
 
     cmd_type, cmd_valu = _get_cli_arg()
@@ -1461,30 +2123,33 @@ def extra_command() -> str:
     if cmd_type == "list":
         _cmd_list(cmd_valu)
     if cmd_type == "install":
-        _cmd_install(cmd_valu[0] if cmd_valu else vpkg_retvalu)
+        _cmd_install(_func_aux.first_or_empty(cmd_valu, vpkg_retvalu))
     if cmd_type == "remove":
-        _cmd_remove(cmd_valu[0] if cmd_valu else vpkg_retvalu)
+        _cmd_remove(_func_aux.first_or_empty(cmd_valu, vpkg_retvalu))
     if cmd_type == "shell":
         _cmd_shell(cmd_valu)
     if cmd_type == "excu":
         _cmd_excu(cmd_valu)
     if cmd_type == "gen_conf":
         _cmd_gen_conf(cmd_valu)
+    if cmd_type == "conf":
+        _cmd_conf(cmd_valu)
+    if cmd_type == "clean_cache":
+        _cmd_clean_cache(cmd_valu)
+    if cmd_type == "clean":
+        _cmd_clean(cmd_valu)
     return vpkg_retvalu
+
 
 def main() -> str:
     init_program()
     log_info(f"info->vpkg local_path...>{vpkg_root}<")
     log_info(f"info->vpkg config_file path...>{vpkg_conf_path}<")
-    log_info(f"info->vpkg config_file exist...>{os.path.exists(vpkg_conf_path)}<")
+    log_info(f"info->vpkg config_file exist...>{_func_aux.exists(vpkg_conf_path)}<")
     extra_config()
-    # _info_width = max(len(k) for k in vpkg_info.keys())
-    # _info_rows = ["info->vpkg_info:"]
-    # for _k, _v in vpkg_info.items():
-    #     _info_rows.append("    {key:<{width}} -> {val}".format(key=_k, width=_info_width, val=_v))
-    # log_info("\n".join(_info_rows))
     extra_command()
     return vpkg_retvalu
+
 
 if __name__ == "__main__":
     main()

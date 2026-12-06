@@ -1,0 +1,407 @@
+# lastEdit=>2026.09.10-21:58
+# lastEdit=>2026.08.28-19:37
+# lastEdit=>2026.04.18-20:54
+# creat:2026.04.18
+##################################################
+##################################################
+##################################################
+# 1.只允许使用“#”进行单行注释
+# 2.合法的“条目(item)”
+#   |-item_type: [info->sftw,info->tool,info->script]
+#   |-“info->sftw”:vpkg软件信息
+#   |-“info->tool”:可安装工具信息
+#   |-“info->script”:创建的脚本信息
+# 3.“{}”:由python传入全局变量
+#   |-{vpkg_root}: vpkg.py,vpkg_config.txt等文件所在的路径
+#   |-{vpkg_x64-win} = {vpkg_root}/x64-win: x64-win平台根目录
+#   |---{vpkg_x64-win_tool} = {vpkg_x64-win}/tool: x64-win工具默认安装根目录
+#   |---{vpkg_x64-win_script} = {vpkg_x64-win}/script: x64-win脚本默认写入根目录
+#   |-{vpkg_x64-linux} = {vpkg_root}/x64-linux
+#   |---{vpkg_x64-linux_tool} = {vpkg_x64-linux}/tool
+#   |---{vpkg_x64-linux_script} = {vpkg_x64-linux}/script
+# 3.“关键词<keyword>”:由python实现每个条目内部的自引用
+#   |-sftw不允许内部自引用
+#   |-sftw关键字顺序: platform,name,version,website,autor->publish->description
+#   |-tool关键词顺序及引用层级: platform,name,version,website->local_path->symbol_excu->install->env_arg
+#   |-script关键词顺序及引用层级: platform,name,version,website->local_path->content
+#   |-只允许向前引用关键词,在python中通过按顺序替换字符实现该功能
+#   |-支持的keyword: 可选platform/name/version/local_path/symbol_excu
+#   |-每个条目的关键字类型,数量,顺序必须严格匹配,匹配到的值可以为空,但关键字不能缺失
+# 3.“<item_type.item_name.keyword>”:由python实现跨条目的互相引用
+#   |-只允许向前引用,只允许后续条目引用前面条目
+#   |-item_type可选sftw/tool/script: 指定引用条目类型
+#   |-item_name为选定类型下属的“条目”
+#   |-keyword为选定“条目”下的关键词: 可选platform/name/version/local_path/symbol_excu
+# 4.tool条目下软件的一般安装路径:{vpkg_root}/<platform>/tool/<name>/<version>
+#   |-下载文件为“单个其他文件”: 直接下载后移动到“安装路径”
+#   |-下载文件为“单个可执行文件”: 直接下载后移动到“安装路径”
+#   |-下载文件为“单个压缩包文件”: 下载后解压->找到解压文件夹下“包含非单个文件夹”的层级->将该层级的所有文件移动到“安装路径”
+#   |-err->(原生支持困难,需要借助7z工具)下载文件为“分卷压缩包文件”: 下载后解压->找到解压文件夹下“包含非单个文件夹”的层级->将该层级的所有文件移动到“安装路径”
+# 5.tool条目输入规范
+#   |-install关键词下的“分卷压缩包”必须放在“紧邻”的位置，不允许间隔放置
+#   |-env_arg关键词下的“统一变量”必须放在“紧邻”的位置，不允许间隔放置
+##################################################
+##################################################
+##################################################
+
+# 00.sftw_info
+info=>sftw
+    # https://api.github.com/repos/{user_name}/{repo_name}/releases/latest
+    # https://github.com/<user_name>/<repo_name>/releases/latest/download/<file_name>
+    platform: x64-win
+    name: vpkg
+    version: v20260914
+    website: https://vgtxc.xyz
+    autor: vgtxc
+    publish: 2026.09.14
+    description: A lightWight software manager!!!
+
+# 01.01.03.tool: a7z
+info->tool
+    platform: x64-win
+    name: a7z
+    version: v26.04
+    website: https://www.7-zip.org/
+    local_path: {vpkg_root}/<platform>/tool/<name>/<version>
+    symbol_excu: <local_path>/7za.exe
+    init->install
+        <local_path> = https://github.com/ip7z/7zip/releases/download/26.04/7z2604-extra.7z
+    over->install
+    init->env_arg
+        path = <local_path>
+    over->env_arg
+
+# 01.01.02.tool: aria2
+info->tool
+    platform: x64-win
+    name: aria2
+    version: v1.37.0
+    website: https://github.com/aria2/aria2
+    local_path: {vpkg_root}/<platform>/tool/<name>/<version>
+    symbol_excu: <local_path>/aria2c.exe
+    # 规范"install_path" = url_download_list
+    init->install
+        <local_path> = https://github.com/aria2/aria2/releases/latest/download/aria2-1.37.0-win-64bit-build1.zip
+    over->install
+    init->env_arg
+        aria2_home = <local_path>
+        path = <local_path>
+    over->env_arg
+
+# 01.01.01.tool: ffmpeg
+info->tool
+    platform: x64-win
+    name: ffmpeg
+    version: v20260918
+    website: https://github.com/BtbN/FFmpeg-Builds
+    local_path: {vpkg_root}/<platform>/tool/<name>/<version>
+    symbol_excu: <local_path>/bin/ffmpeg.exe
+    init->install
+        <local_path> = https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.0-latest-winarm64-gpl-9.0.zip
+    over->install
+    init->env_arg
+        path = <local_path>
+    over->env_arg
+
+# 01.02.01.tool: git
+info->tool
+    platform: x64-win
+    name: git
+    version: v2.55.0
+    website: https://git-scm.com/
+    local_path: {vpkg_root}/<platform>/tool/<name>/<version>
+    symbol_excu: <local_path>/bin/git.exe
+    init->install
+        <local_path> = https://github.com/git-for-windows/git/releases/download/v2.55.0.windows.5/PortableGit-2.55.0.5-64-bit.7z.exe
+    over->install
+    init->env_arg
+        path = <local_path>
+    over->env_arg
+
+# 01.02.02.tool: pixi
+info->tool
+    platform: x64-win
+    name: pixi
+    version: v0.80.0
+    website: https://github.com/prefix-dev/pixi
+    local_path: {vpkg_root}/<platform>/tool/<name>/<version>
+    symbol_excu:<local_path>/pixi.exe
+    init->install
+        <local_path> = https://github.com/prefix-dev/pixi/releases/download/v0.80.0/pixi-x86_64-pc-windows-msvc.zip
+    over->install
+    init->env_arg
+        path = <local_path>
+    over->env_arg
+
+# 01.02.03.tool: uv
+info->tool
+    platform: x64-win
+    name: uv
+    version: v0.12.13
+    website: https://github.com/astral-sh/uv
+    local_path: {vpkg_root}/<platform>/tool/<name>/<version>
+    symbol_excu: <local_path>/uv.exe
+    init->install
+        <local_path> = https://releases.astral.sh/github/uv/releases/download/0.12.13/uv-x86_64-pc-windows-msvc.zip
+    over->install
+    init->env_arg
+        path = <local_path>
+    over->env_arg
+
+# 01.02.04.tool: xmake
+info->tool
+    platform: x64-win
+    name: xmake
+    version: v3.1.1
+    website: https://github.com/xmake-io/xmake
+    local_path: {vpkg_root}/<platform>/tool/<name>/<version>
+    symbol_excu: <local_path>/xmake.exe
+    init->install
+        <local_path> = https://github.com/xmake-io/xmake/releases/download/v3.1.1/xmake-v3.1.1.win64.zip
+    over->install
+    init->env_arg
+        path = <local_path>
+    over->env_arg
+
+# 01.03.01.tool: nodejs
+info->tool
+    platform: x64-win
+    name: nodejs
+    version: v26.8.2
+    website: https://nodejs.org
+    local_path: {vpkg_root}/<platform>/tool/<name>/<version>
+    symbol_excu: <local_path>/node.exe
+    init->install
+        <local_path> = https://nodejs.org/dist/v26.8.2/node-v26.8.2-win-x64.zip
+    over->install
+    init->env_arg
+        # npm安装路径
+        path = <local_path>
+    over->env_arg
+
+# 01.03.02.tool: python
+info->tool
+    platform: x64-win
+    name: python
+    version: v3.14.7
+    website: https://www.python.org
+    local_path: {vpkg_root}/<platform>/tool/<name>/<version>
+    symbol_excu: <local_path>/python.exe
+    init->install
+        <local_path> = https://www.python.org/ftp/python/3.14.7/python-3.14.7-embed-amd64.zip
+        <local_path> = https://bootstrap.pypa.io/get-pip.py
+    over->install
+    init->env_arg
+        # 安装pip
+        path = <local_path>
+    over->env_arg
+
+# 01.03.03.tool: rust
+info->tool
+    platform: x64-win
+    name: rust
+    version: v1.98.1
+    website: https://rust-lang.org/
+    local_path: {vpkg_root}/<platform>/tool/<name>/<version>
+    symbol_excu: <local_path>/rustup-init.exe
+    init->install
+        <local_path> = https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe
+    over->install
+    init->env_arg
+        rustup_home = <local_path>/rustup_home
+        cargo_home = <local_path>/cargo_home
+        path = <local_path>
+        path = <local_path>/cargo_home/bin
+        path = <local_path>/rustup_home
+    over->env_arg
+
+# 01.03.04.tool: java
+info->tool
+    platform: x64-win
+    name: java
+    version: v26
+    website: https://www.java.com
+    local_path: {vpkg_root}/<platform>/tool/<name>/<version>
+    symbol_excu: <local_path>/java.exe
+    init->install
+        <local_path> = https://download.oracle.com/java/26/latest/jdk-26_windows-x64_bin.zip
+    over->install
+    init->env_arg
+        path = <local_path>
+    over->env_arg
+
+# 01.03.05.tool: vlang
+info->tool
+    platform: x64-win
+    name: vlang
+    version: v0.5
+    website: https://vlang.io/
+    local_path: {vpkg_root}/<platform>/tool/<name>/<version>
+    symbol_excu: <local_path>/v.exe
+    init->install
+        <local_path> = https://github.com/vlang/v/releases/latest/download/v_windows.zip
+    over->install
+    init->env_arg
+        path = <local_path>
+    over->env_arg
+
+# 01.03.06.tool: zig
+info->tool
+    platform: x64-win
+    name: zig
+    version: v0.17.0
+    website: https://ziglang.org/
+    local_path: {vpkg_root}/<platform>/tool/<name>/<version>
+    symbol_excu: <local_path>/zig.exe
+    init->install
+        <local_path> = https://ziglang.org/builds/zig-x86_64-windows-0.17.0-dev.2125+0d600e488.zip
+    over->install
+    init->env_arg
+        path = <local_path>
+    over->env_arg
+
+# 01.03.07.tool: golang
+info->tool
+    platform: x64-win
+    name: golang
+    version: v1.27.1
+    website: https://golang.google.cn/
+    local_path: {vpkg_root}/<platform>/tool/<name>/<version>
+    symbol_excu: <local_path>/go.exe
+    init->install
+        <local_path> = https://golang.google.cn/dl/go1.27.1.windows-amd64.zip
+    over->install
+    init->env_arg
+        path = <local_path>
+        go_root = <local_path>
+    over->env_arg
+
+# 01.03.08.tool: mingw_w64
+info->tool
+    platform: x64-win
+    name: mingw_w64
+    version: v16.2.0
+    website: https://github.com/niXman/mingw-builds-binaries
+    local_path: {vpkg_root}/<platform>/tool/<name>/<version>
+    symbol_excu: <local_path>/bin/gcc.exe
+    init->install
+        <local_path> = https://github.com/niXman/mingw-builds-binaries/releases/download/16.2.0-rt_v14-rev1/x86_64-16.2.0-release-posix-seh-ucrt-rt_v14-rev1.7z
+    over->install
+    init->env_arg
+        path = <local_path>/bin
+    over->env_arg
+
+# 01.03.08.tool: mingw_llvm
+info->tool
+    platform: x64-win
+    name: mingw_llvm
+    version: v20260908
+    website: https://github.com/mstorsjo/llvm-mingw
+    local_path: {vpkg_root}/<platform>/tool/<name>/<version>
+    symbol_excu: <local_path>/bin/gcc.exe
+    init->install
+        <local_path> = https://github.com/mstorsjo/llvm-mingw/releases/download/20260908/llvm-mingw-20260908-ucrt-x86_64.zip
+    over->install
+    init->env_arg
+        path = <local_path>/bin
+    over->env_arg
+
+# 01.03.08.tool: msvc_llvm
+info->tool
+    platform: x64-win
+    name: msvc_llvm
+    version: v777.3.1
+    website: https://github.com/aftermathlabs/llvm-msvc
+    local_path: {vpkg_root}/<platform>/tool/<name>/<version>
+    symbol_excu: <local_path>/bin/clang-cl.exe
+    init->install
+        <local_path> = https://github.com/aftermathlabs/llvm-msvc/releases/download/llvm-msvc-v777.3.1/windows-wrapper-llvm-msvc-PDB.zip.001
+        <local_path> = https://github.com/aftermathlabs/llvm-msvc/releases/download/llvm-msvc-v777.3.1/windows-wrapper-llvm-msvc-PDB.zip.002
+    over->install
+    init->env_arg
+        path = <local_path>/bin
+    over->env_arg
+
+# 01.03.08.tool: tinycc
+info->tool
+    platform: x64-win
+    name: tinycc
+    version: v0.9.27
+    website: https://bellard.org/tcc/
+    local_path: {vpkg_root}/<platform>/tool/<name>/<version>
+    symbol_excu: <local_path>/tcc.exe
+    init->install
+        <local_path> = https://github.com/TinyCC/tinycc/archive/refs/tags/release_0_9_27.zip
+    over->install
+    init->env_arg
+        path = <local_path>
+    over->env_arg
+
+# 01.03.09.tool: lua
+info->tool
+    platform: x64-win
+    name: lua
+    version: v5.5.0
+    website: https://www.lua.org/
+    local_path: {vpkg_root}/<platform>/tool/<name>/<version>
+    symbol_excu: <local_path>/bin/lua55.exe
+    init->install
+        <local_path>/bin = https://zenlayer.dl.sourceforge.net/project/luabinaries/5.5.0/Tools%20Executables/lua-5.5.0_Win64_bin.zip
+        <local_path>/lib = https://twds.dl.sourceforge.net/project/luabinaries/5.5.0/Windows%20Libraries/Static/lua-5.5.0_Win64_mingw6_lib.zip
+        <local_path>/pkg = https://luarocks.github.io/luarocks/releases/luarocks-3.13.0-windows-64.zip
+    over->install
+    init->env_arg
+        lua = <local_path>/bin/lua55.exe
+        lua_root = <local_path>
+        lua_excu = <local_path>/bin/lua55.exe
+        lua_bindir = <local_path>/bin
+        lua_libdir = <local_path>/lib
+        lua_incdir = <local_path>/lib/include
+        luarocks_root = <local_path>/pkg
+        luarocks_config = <local_path>/pkg/config.lua
+        path = <local_path>/pkg
+        path = <local_path>/bin
+    over->env_arg
+
+# 02.01.script: proxy_clash
+info->script
+    platform: x64-win
+    name: proxy_clash.bat
+    version: 1.0
+    website: void
+    local_path: {vpkg_root}/<platform>/script
+    init->content
+        @echo off
+        set http_proxy=127.0.0.1:7890
+        set https_proxy=127.0.0.1:7890
+        echo info-}set the proxy to http://127.0.0.1:7890
+    over->content
+
+# 02.01.script: proxy_v2ray
+info->script
+    platform: x64-win
+    name: proxy_v2ray.bat
+    version: 1.0
+    website: void
+    local_path: {vpkg_root}/<platform>/script
+    init->content
+        @echo off
+        set http_proxy=127.0.0.1:7880
+        set https_proxy=127.0.0.1:7880
+        echo info-}set the proxy to http://127.0.0.1:7880
+    over->content
+
+# 02.01.script: unproxy
+info->script
+    platform: x64-win
+    name: unproxy.bat
+    version: 1.0
+    website: void
+    local_path: {vpkg_root}/<platform>/script
+    init->content
+        @echo off
+        set http_proxy=
+        set https_proxy=
+        echo info-}remove the proxy
+    over->content
+
